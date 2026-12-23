@@ -74,6 +74,8 @@ pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet
                     is_dir: false,
                     size,
                 });
+            } else {
+                warnings.push(same_name(raw_input));
             }
             continue;
         }
@@ -91,6 +93,9 @@ pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet
                 continue;
             }
             if !seen.insert(archive_path.clone()) {
+                if !entry.file_type().is_dir() {
+                    warnings.push(same_name(entry.path()));
+                }
                 continue;
             }
             let is_dir = entry.file_type().is_dir();
@@ -130,6 +135,13 @@ pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet
     })
 }
 
+fn same_name(path: &Path) -> String {
+    format!(
+        "skipped '{}': another added file has the same name",
+        path.display()
+    )
+}
+
 /// Build an `ArchiveEntry` cleanly from normalized metadata.
 pub fn make_entry(
     raw_path: &str,
@@ -167,6 +179,13 @@ pub fn make_entry(
     })
 }
 
+/// Size of the archive with all its parts.
+pub fn archive_size(path: &Path) -> std::io::Result<u64> {
+    crate::volumes::volume_paths(path)
+        .iter()
+        .try_fold(0, |sum, p| Ok(sum + fs::metadata(p)?.len()))
+}
+
 pub fn split_parent_name(path: &str) -> (String, String) {
     match path.rsplit_once('/') {
         Some((parent, name)) => (parent.to_owned(), name.to_owned()),
@@ -179,7 +198,7 @@ pub fn build_listing(
     format: ArchiveFormat,
     entries: Vec<ArchiveEntry>,
 ) -> Result<ArchiveListing, RustyRarError> {
-    let archive_size = fs::metadata(archive_path)?.len();
+    let archive_size = archive_size(archive_path)?;
     let mut total_uncompressed = 0u64;
     let mut total_compressed = 0u64;
     let mut folder_count = 0usize;
@@ -224,7 +243,9 @@ pub fn matches_selection(entry_path: &str, selected: &[String]) -> bool {
     }
     selected.iter().any(|sel| {
         let sel_trim = sel.trim_end_matches('/');
-        entry_path == sel_trim || entry_path.starts_with(&format!("{sel_trim}/"))
+        entry_path
+            .strip_prefix(sel_trim)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
 }
 

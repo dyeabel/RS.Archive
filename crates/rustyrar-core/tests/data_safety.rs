@@ -29,6 +29,7 @@ fn create_opts(input: &Path, output: &Path, format: ArchiveFormat) -> CreateOpti
         password: None,
         threads: 2,
         overwrite: false,
+        part_size: None,
     }
 }
 

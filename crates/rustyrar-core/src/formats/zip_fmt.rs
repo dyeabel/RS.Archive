@@ -8,6 +8,7 @@ use zip::write::{FileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::RustyRarError;
+use crate::edit::{EditPlan, Mapped};
 use crate::formats::{
     InputItem, build_listing, collect_input_items, make_entry, matches_selection,
 };
@@ -18,9 +19,10 @@ use crate::output::{ExtractSession, PendingArchive, Target, local_time, modified
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::normalize_archive_entry_path;
+use crate::volumes::ArchiveFile;
 
 pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
-    let file = BufReader::new(File::open(path)?);
+    let file = BufReader::new(ArchiveFile::open(path)?);
     let mut archive = ZipArchive::new(file)?;
     let mut entries = Vec::with_capacity(archive.len());
 
@@ -145,6 +147,7 @@ pub fn create_zip(
     inputs: &[PathBuf],
     output_path: &Path,
     overwrite: bool,
+    part_size: Option<u64>,
     level: CompressionLevel,
     password: Option<&str>,
     threads: usize,
@@ -155,9 +158,42 @@ pub fn create_zip(
     let input = collect_input_items(inputs, output_path)?;
     tracker.set_totals(input.file_count(), input.total_bytes);
 
-    let output = PendingArchive::begin(output_path, overwrite)?;
+    let mut output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
     let mut writer = ZipWriter::new(output.writer());
+    write_zip_items(
+        &mut writer,
+        &input.items,
+        level,
+        password,
+        threads,
+        tracker,
+        cancel,
+    )?;
+    writer.finish()?.flush()?;
+    let output_path = output.commit(None)?;
+    tracker.finish();
+    let snap = tracker.snapshot();
 
+    Ok(OperationSummary {
+        output_path,
+        format: ArchiveFormat::Zip,
+        files_processed: snap.files_done,
+        bytes_processed: snap.bytes_done,
+        elapsed_ms: snap.elapsed_ms,
+        average_speed_mb_s: snap.speed_mb_s,
+        warnings: input.warnings,
+    })
+}
+
+fn write_zip_items<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    items: &[InputItem],
+    level: CompressionLevel,
+    password: Option<&str>,
+    threads: usize,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<(), RustyRarError> {
     let base_options = if level == CompressionLevel::Store {
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
     } else {
@@ -172,7 +208,7 @@ pub fn create_zip(
 
     let pool = build_rayon_pool(threads)?;
     let parallel = |i: &InputItem| !i.is_dir && i.size <= PARALLEL_FILE_MAX && password.is_none();
-    let mut rest = input.items.as_slice();
+    let mut rest = items;
     while let Some(item) = rest.first() {
         cancel.check()?;
         if item.is_dir {
@@ -185,7 +221,7 @@ pub fn create_zip(
             continue;
         }
         if !parallel(item) {
-            write_zip_file(&mut writer, item, file_options, tracker, cancel)?;
+            write_zip_file(writer, item, file_options, tracker, cancel)?;
             rest = &rest[1..];
             continue;
         }
@@ -217,20 +253,72 @@ pub fn create_zip(
         }
     }
 
-    writer.finish()?.flush()?;
-    output.commit(None)?;
-    tracker.finish();
-    let snap = tracker.snapshot();
+    Ok(())
+}
 
-    Ok(OperationSummary {
-        output_path: output_path.to_path_buf(),
-        format: ArchiveFormat::Zip,
-        files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
-        elapsed_ms: snap.elapsed_ms,
-        average_speed_mb_s: snap.speed_mb_s,
-        warnings: input.warnings,
-    })
+/// Write a changed copy of a ZIP archive. Kept entries are copied as they are stored.
+pub(crate) fn edit_zip<W: Write + Seek>(
+    archive_path: &Path,
+    out: W,
+    plan: &EditPlan,
+    password: Option<&str>,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<W, RustyRarError> {
+    let mut archive = ZipArchive::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
+    let mut writer = ZipWriter::new(out);
+    writer.set_raw_comment(archive.comment().into())?;
+
+    let mut encrypted: Option<(u64, usize)> = None;
+    let mut kept = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i)?;
+        if entry.encrypted() && !entry.is_dir() {
+            let candidate = (entry.compressed_size(), i);
+            encrypted = Some(encrypted.map_or(candidate, |e| e.min(candidate)));
+        }
+        let raw_name = entry.name()?.into_owned();
+        match normalize_archive_entry_path(&raw_name) {
+            // An entry with an unsafe name is not listed either; leave it alone.
+            Err(_) => kept.push((i, None)),
+            Ok(norm) => match plan.map(&norm) {
+                Mapped::Dropped => {}
+                Mapped::Same => kept.push((i, None)),
+                Mapped::Renamed(new) if entry.is_dir() => kept.push((i, Some(new + "/"))),
+                Mapped::Renamed(new) => kept.push((i, Some(new))),
+            },
+        }
+    }
+    let password = match (encrypted, plan.added.is_empty()) {
+        // New files get the password of the archive, so it has to be the right one.
+        (Some((_, index)), false) => {
+            let password = password.ok_or(RustyRarError::PasswordRequired)?;
+            let mut entry = open_zip_entry(&mut archive, index, Some(password))?;
+            io::copy(&mut entry, &mut io::sink()).map_err(|_| RustyRarError::InvalidPassword)?;
+            Some(password)
+        }
+        _ => None,
+    };
+
+    for (index, new_name) in kept {
+        cancel.check()?;
+        let entry = archive.by_index_raw(index)?;
+        tracker.set_current_file(entry.name()?);
+        match new_name {
+            Some(name) => writer.raw_copy_file_rename(entry, name)?,
+            None => writer.raw_copy_file(entry)?,
+        }
+    }
+    write_zip_items(
+        &mut writer,
+        &plan.added,
+        plan.level,
+        password,
+        0,
+        tracker,
+        cancel,
+    )?;
+    Ok(writer.finish()?)
 }
 
 /// Extract a `.zip` archive in parallel using Rayon worker-local `ZipArchive` handles,
@@ -249,7 +337,7 @@ pub fn extract_zip(
     cancel.check()?;
     let session = ExtractSession::new(archive_path, dest_dir, overwrite)?;
 
-    let mut index_archive = ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
+    let mut index_archive = ZipArchive::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
     // Keyed by destination: when a name is stored twice, only the last entry is extracted.
     let mut files: HashMap<PathBuf, (usize, Target, u64)> = HashMap::new();
 
@@ -284,7 +372,7 @@ pub fn extract_zip(
             .try_for_each(|chunk| -> Result<(), RustyRarError> {
                 let mut archive = ZipArchive::new(BufReader::with_capacity(
                     256 * 1024,
-                    File::open(archive_path)?,
+                    ArchiveFile::open(archive_path)?,
                 ))?;
                 for (index, target, _) in chunk {
                     cancel.check()?;
@@ -354,7 +442,7 @@ pub fn test_zip(
     cancel: &CancelToken,
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
-    let mut archive = ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
+    let mut archive = ZipArchive::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
     let total_files = archive.len() as u64;
     tracker.set_totals(total_files, 0);
     let mut tested = 0u64;
@@ -404,7 +492,7 @@ pub fn preview_zip(
 ) -> Result<PreviewContent, RustyRarError> {
     let target_norm = normalize_archive_entry_path(entry_path)?;
     let max_bytes = max_preview_bytes_for_entry(&target_norm);
-    let mut archive = ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
+    let mut archive = ZipArchive::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
 
     for i in 0..archive.len() {
         let name_matches = matches!(

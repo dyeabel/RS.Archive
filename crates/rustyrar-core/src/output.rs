@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,6 +14,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
 use crate::security::sanitize_extract_path;
+use crate::volumes::{any_part_exists, part_path};
 
 const WRITE_BUFFER: usize = 256 * 1024;
 
@@ -79,34 +80,144 @@ fn unique_path_where(path: &Path, is_free: impl Fn(&Path) -> bool) -> PathBuf {
 
 /// A new archive that replaces its destination only after it was written completely.
 pub struct PendingArchive {
-    tmp: NamedTempFile,
+    /// One file, or one per part of a split archive.
+    parts: Vec<NamedTempFile>,
+    part_size: Option<u64>,
     target: PathBuf,
     overwrite: bool,
 }
 
+const MAX_PARTS: u64 = 999;
+
 impl PendingArchive {
     pub fn begin(target: &Path, overwrite: bool) -> Result<Self, RustyRarError> {
+        Self::begin_split(target, overwrite, None)
+    }
+
+    /// With `part_size`, a larger archive is stored as `target.001`, `target.002`, ... These
+    /// parts never replace existing ones: `overwrite` is about `target` itself.
+    pub fn begin_split(
+        target: &Path,
+        overwrite: bool,
+        part_size: Option<u64>,
+    ) -> Result<Self, RustyRarError> {
         if !overwrite && fs::symlink_metadata(target).is_ok() {
             return Err(RustyRarError::AlreadyExists(target.display().to_string()));
+        }
+        if part_size.is_some_and(|size| size < MIN_PART_SIZE) {
+            return Err(RustyRarError::InvalidInput(format!(
+                "parts must have at least {} KB",
+                MIN_PART_SIZE / 1024
+            )));
+        }
+        if let Some(part) = part_size.and_then(|_| any_part_exists(target)) {
+            return Err(RustyRarError::AlreadyExists(part.display().to_string()));
         }
         let dir = parent_dir(target);
         fs::create_dir_all(dir)?;
         Ok(Self {
-            tmp: temp_in(dir)?,
+            parts: vec![temp_in(dir)?],
+            part_size,
             target: target.to_path_buf(),
             overwrite,
         })
     }
 
-    pub fn writer(&self) -> BufWriter<&File> {
-        BufWriter::with_capacity(1024 * 1024, self.tmp.as_file())
+    pub fn writer(&mut self) -> BufWriter<PartWriter<'_>> {
+        BufWriter::with_capacity(
+            1024 * 1024,
+            PartWriter {
+                size: self.part_size.unwrap_or(u64::MAX),
+                dir: parent_dir(&self.target),
+                parts: &mut self.parts,
+                pos: 0,
+                len: 0,
+            },
+        )
     }
 
-    pub fn commit(self, modified: Option<SystemTime>) -> Result<(), RustyRarError> {
+    /// Where the finished data is now, for a check before `commit`.
+    pub fn path(&self) -> &Path {
+        self.parts[0].path()
+    }
+
+    /// Returns the path of the archive (of its first part, when it was split).
+    pub fn commit(self, modified: Option<SystemTime>) -> Result<PathBuf, RustyRarError> {
         if let Some(t) = modified {
-            let _ = self.tmp.as_file().set_modified(t);
+            for part in &self.parts {
+                let _ = part.as_file().set_modified(t);
+            }
         }
-        persist(self.tmp.into_temp_path(), &self.target, self.overwrite)
+        if self.parts.len() == 1 {
+            let tmp = self.parts.into_iter().next().expect("one part");
+            persist(tmp.into_temp_path(), &self.target, self.overwrite)?;
+            return Ok(self.target);
+        }
+        let mut done: Vec<PathBuf> = Vec::new();
+        for (n, tmp) in (1..).zip(self.parts) {
+            let path = part_path(&self.target, n, 3);
+            if let Err(e) = persist(tmp.into_temp_path(), &path, false) {
+                for path in done {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(e);
+            }
+            done.push(path);
+        }
+        Ok(done.swap_remove(0))
+    }
+}
+
+const MIN_PART_SIZE: u64 = 64 * 1024;
+
+/// Spreads the archive over files of `size` bytes. Encoders seek back to fill in sizes, so any
+/// position in any part can be written again.
+pub struct PartWriter<'a> {
+    parts: &'a mut Vec<NamedTempFile>,
+    dir: &'a Path,
+    size: u64,
+    pos: u64,
+    len: u64,
+}
+
+impl Write for PartWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let index = self.pos / self.size;
+        if index >= MAX_PARTS {
+            return Err(io::Error::other(format!(
+                "the archive needs more than {MAX_PARTS} parts; choose a larger part size"
+            )));
+        }
+        let index = index as usize;
+        while self.parts.len() <= index {
+            self.parts.push(temp_in(self.dir)?);
+        }
+        let offset = self.pos % self.size;
+        let max = usize::try_from(self.size - offset).map_or(buf.len(), |n| n.min(buf.len()));
+        let mut file = self.parts[index].as_file();
+        file.seek(SeekFrom::Start(offset))?;
+        let n = file.write(&buf[..max])?;
+        self.pos += n as u64;
+        self.len = self.len.max(self.pos);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for PartWriter<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        };
+        self.pos = pos.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.pos)
     }
 }
 
@@ -277,6 +388,11 @@ impl PendingFile {
         persist(tmp, &self.target, self.replace)?;
         Ok(out)
     }
+}
+
+/// Carry the Mark of the Web over to the changed copy of an archive.
+pub fn copy_zone(from: &Path, to: &Path) {
+    write_zone(to, read_zone(from).as_deref());
 }
 
 fn zone_stream(path: &Path) -> PathBuf {

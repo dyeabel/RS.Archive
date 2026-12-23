@@ -4,16 +4,19 @@ use std::path::Path;
 use tar::Builder;
 
 use crate::RustyRarError;
-use crate::formats::{build_listing, collect_input_items, make_entry, tar_fmt::write_tar_items};
+use crate::formats::{
+    archive_size, build_listing, collect_input_items, make_entry, tar_fmt::write_tar_items,
+};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::output::{ExtractSession, PendingArchive, modified_of};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
+use crate::volumes::ArchiveFile;
 
 pub fn list_zst(path: &Path) -> Result<ArchiveListing, RustyRarError> {
-    let archive_size = fs::metadata(path)?.len();
+    let archive_size = archive_size(path)?;
     let inner_name = zst_inner_name(path);
     let entry = make_entry(
         &inner_name,
@@ -39,6 +42,7 @@ pub fn create_zst(
     inputs: &[std::path::PathBuf],
     output_path: &Path,
     overwrite: bool,
+    part_size: Option<u64>,
     format: ArchiveFormat,
     level: CompressionLevel,
     threads: usize,
@@ -63,7 +67,7 @@ pub fn create_zst(
         tracker.set_totals(1, total);
         tracker.set_current_file(src.file_name().unwrap_or_default().to_string_lossy());
 
-        let output = PendingArchive::begin(output_path, overwrite)?;
+        let mut output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
         let mut encoder = zstd::stream::write::Encoder::new(output.writer(), level.zstd_level())?;
         encoder.include_checksum(true)?;
         let _ = encoder.multithread(worker_count);
@@ -71,13 +75,13 @@ pub fn create_zst(
         let mut reader = TrackedReader::new(BufReader::new(File::open(src)?), tracker, cancel);
         io::copy(&mut reader, &mut encoder)?;
         encoder.finish()?.flush()?;
-        output.commit(modified_of(src))?;
+        let output_path = output.commit(modified_of(src))?;
         tracker.inc_files(1);
         tracker.finish();
 
         let snap = tracker.snapshot();
         return Ok(OperationSummary {
-            output_path: output_path.to_path_buf(),
+            output_path,
             format: ArchiveFormat::Zst,
             files_processed: 1,
             bytes_processed: total,
@@ -90,7 +94,7 @@ pub fn create_zst(
     let input = collect_input_items(inputs, output_path)?;
     tracker.set_totals(input.file_count(), input.total_bytes);
 
-    let output = PendingArchive::begin(output_path, overwrite)?;
+    let mut output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
     let mut encoder = zstd::stream::write::Encoder::new(output.writer(), level.zstd_level())?;
     encoder.include_checksum(true)?;
     let _ = encoder.multithread(worker_count);
@@ -98,12 +102,12 @@ pub fn create_zst(
     let mut builder = Builder::new(encoder);
     write_tar_items(&mut builder, &input.items, tracker, cancel)?;
     builder.into_inner()?.finish()?.flush()?;
-    output.commit(None)?;
+    let output_path = output.commit(None)?;
 
     tracker.finish();
     let snap = tracker.snapshot();
     Ok(OperationSummary {
-        output_path: output_path.to_path_buf(),
+        output_path,
         format,
         files_processed: snap.files_done,
         bytes_processed: snap.bytes_done,
@@ -129,7 +133,8 @@ pub fn extract_zst(
     tracker.set_totals(1, 0);
     tracker.set_current_file(&out_name);
 
-    let mut decoder = zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))?;
+    let mut decoder =
+        zstd::stream::read::Decoder::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
     io::copy(
         &mut decoder,
         &mut TrackedWriter::new(&mut out, tracker, cancel),
@@ -156,7 +161,8 @@ pub fn test_zst(
     cancel: &CancelToken,
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
-    let mut dec = zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))?;
+    let mut dec =
+        zstd::stream::read::Decoder::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
     let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
     let bytes = io::copy(&mut dec, &mut sink)?;
     tracker.inc_files(1);
@@ -173,7 +179,7 @@ pub fn test_zst(
 
 pub fn preview_zst(archive_path: &Path, entry_path: &str) -> Result<PreviewContent, RustyRarError> {
     let max_bytes = max_preview_bytes_for_entry(entry_path);
-    let dec = zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))?;
+    let dec = zstd::stream::read::Decoder::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
     let mut buf = Vec::new();
     dec.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
     let total = buf.len() as u64;

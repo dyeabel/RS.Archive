@@ -139,6 +139,14 @@ impl ProgressTracker {
         self.bytes_total.store(bytes_total, Ordering::Relaxed);
     }
 
+    /// Count from zero again, for the next stage of the same job.
+    pub fn restart(&self, files_total: u64, bytes_total: u64) {
+        self.files_done.store(0, Ordering::Relaxed);
+        self.bytes_done.store(0, Ordering::Relaxed);
+        self.set_totals(files_total, bytes_total);
+        self.maybe_emit(true);
+    }
+
     pub fn set_output_limit(&self, bytes: u64) {
         self.output_limit.store(bytes, Ordering::Relaxed);
     }

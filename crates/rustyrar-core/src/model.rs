@@ -175,6 +175,9 @@ pub struct CreateOptions {
     /// Replace an existing file at `output_path`; otherwise creation fails.
     #[serde(default)]
     pub overwrite: bool,
+    /// Split a larger archive into parts of this many bytes (`name.001`, `name.002`, ...).
+    #[serde(default)]
+    pub part_size: Option<u64>,
 }
 
 /// Options for extracting an archive.

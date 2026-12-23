@@ -1,4 +1,5 @@
 pub mod detect;
+pub mod edit;
 pub mod formats;
 pub mod model;
 pub mod ops;
@@ -6,10 +7,13 @@ pub mod output;
 pub mod preview;
 pub mod progress;
 pub mod security;
+pub mod verify;
+pub mod volumes;
 
 use thiserror::Error;
 
 pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
+pub use edit::{ArchiveEdit, EditOptions, edit_archive, supports_edit};
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, CreateOptions, ExtractOptions,
     ExtractTarget, OperationSummary, PreviewContent, TestSummary,
@@ -21,6 +25,8 @@ pub use ops::{
 pub use output::unique_path;
 pub use progress::{CancelToken, ProgressEvent, ProgressTracker};
 pub use security::{normalize_archive_entry_path, sanitize_extract_path};
+pub use verify::Sources;
+pub use volumes::first_volume;
 
 #[derive(Debug, Error)]
 pub enum RustyRarError {

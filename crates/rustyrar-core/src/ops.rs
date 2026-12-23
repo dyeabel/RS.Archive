@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::RustyRarError;
 use crate::detect::{archive_folder_stem, detect_format};
-use crate::formats::matches_selection;
+use crate::formats::{archive_size, matches_selection};
 use crate::formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OperationSummary,
@@ -27,7 +27,7 @@ fn guarded<T>(run: impl FnOnce() -> Result<T, RustyRarError>) -> Result<T, Rusty
 }
 
 /// Like `guarded`; also names the real reason when a cancel or the size limit broke the I/O.
-fn guarded_job<T>(
+pub(crate) fn guarded_job<T>(
     tracker: &ProgressTracker,
     cancel: &CancelToken,
     run: impl FnOnce() -> Result<T, RustyRarError>,
@@ -68,7 +68,7 @@ fn default_output_limit(archive_path: &Path) -> u64 {
 
 /// Size of the archive including the other parts of a multi-volume RAR.
 fn volume_set_size(path: &Path) -> u64 {
-    let own = std::fs::metadata(path).map_or(0, |m| m.len());
+    let own = archive_size(path).unwrap_or(0);
     let name = |p: &Path| {
         p.file_name()
             .unwrap_or_default()
@@ -244,6 +244,7 @@ pub fn create_archive(
                 &opts.inputs,
                 &opts.output_path,
                 opts.overwrite,
+                opts.part_size,
                 opts.level,
                 pw,
                 opts.threads,
@@ -254,6 +255,7 @@ pub fn create_archive(
                 &opts.inputs,
                 &opts.output_path,
                 opts.overwrite,
+                opts.part_size,
                 opts.level,
                 pw,
                 opts.threads,
@@ -265,6 +267,7 @@ pub fn create_archive(
                     &opts.inputs,
                     &opts.output_path,
                     opts.overwrite,
+                    opts.part_size,
                     opts.format,
                     opts.level,
                     tracker,
@@ -275,6 +278,7 @@ pub fn create_archive(
                 &opts.inputs,
                 &opts.output_path,
                 opts.overwrite,
+                opts.part_size,
                 opts.format,
                 opts.level,
                 opts.threads,

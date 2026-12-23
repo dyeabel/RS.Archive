@@ -8,8 +8,10 @@ use std::path::Path;
 use tar::{Archive, Builder, EntryType};
 
 use crate::RustyRarError;
+use crate::edit::{EditPlan, Mapped};
 use crate::formats::{
-    build_listing, collect_input_items, format_unix_timestamp, make_entry, matches_selection,
+    archive_size, build_listing, collect_input_items, format_unix_timestamp, make_entry,
+    matches_selection,
 };
 use crate::model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary,
@@ -19,19 +21,20 @@ use crate::output::{ExtractSession, PendingArchive, modified_of, unix_time};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
 use crate::security::normalize_archive_entry_path;
+use crate::volumes::ArchiveFile;
 
 pub fn list_tar(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
     let entries = match format {
-        ArchiveFormat::Tar => read_tar_entries(BufReader::new(File::open(path)?))?,
-        ArchiveFormat::TarGz => {
-            read_tar_entries(MultiGzDecoder::new(BufReader::new(File::open(path)?)))?
-        }
+        ArchiveFormat::Tar => read_tar_entries(BufReader::new(ArchiveFile::open(path)?))?,
+        ArchiveFormat::TarGz => read_tar_entries(MultiGzDecoder::new(BufReader::new(
+            ArchiveFile::open(path)?,
+        )))?,
         ArchiveFormat::TarZst => {
-            let dec = zstd::stream::read::Decoder::new(BufReader::new(File::open(path)?))?;
+            let dec = zstd::stream::read::Decoder::new(BufReader::new(ArchiveFile::open(path)?))?;
             read_tar_entries(dec)?
         }
         ArchiveFormat::Gz => {
-            let archive_size = fs::metadata(path)?.len();
+            let archive_size = archive_size(path)?;
             let inner_name = gzip_inner_name(path);
             let e = make_entry(
                 &inner_name,
@@ -91,6 +94,7 @@ pub fn create_tar_or_gz(
     inputs: &[std::path::PathBuf],
     output_path: &Path,
     overwrite: bool,
+    part_size: Option<u64>,
     format: ArchiveFormat,
     level: CompressionLevel,
     tracker: &ProgressTracker,
@@ -99,7 +103,7 @@ pub fn create_tar_or_gz(
     cancel.check()?;
     let mut warnings = Vec::new();
     let mut modified = None;
-    let output;
+    let mut output;
     match format {
         ArchiveFormat::Gz => {
             if inputs.len() != 1 || !inputs[0].is_file() {
@@ -113,7 +117,7 @@ pub fn create_tar_or_gz(
             tracker.set_totals(1, fs::metadata(src)?.len());
             tracker.set_current_file(&*name);
             modified = modified_of(src);
-            output = PendingArchive::begin(output_path, overwrite)?;
+            output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
 
             let mtime = modified
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -130,7 +134,7 @@ pub fn create_tar_or_gz(
         ArchiveFormat::Tar | ArchiveFormat::TarGz => {
             let input = collect_input_items(inputs, output_path)?;
             tracker.set_totals(input.file_count(), input.total_bytes);
-            output = PendingArchive::begin(output_path, overwrite)?;
+            output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
             if format == ArchiveFormat::TarGz {
                 let encoder = GzEncoder::new(output.writer(), Compression::new(level.gzip_level()));
                 let mut builder = Builder::new(encoder);
@@ -150,11 +154,11 @@ pub fn create_tar_or_gz(
         }
     }
 
-    output.commit(modified)?;
+    let output_path = output.commit(modified)?;
     tracker.finish();
     let snap = tracker.snapshot();
     Ok(OperationSummary {
-        output_path: output_path.to_path_buf(),
+        output_path,
         format,
         files_processed: snap.files_done,
         bytes_processed: snap.bytes_done,
@@ -189,6 +193,169 @@ pub fn write_tar_items<W: Write>(
     Ok(())
 }
 
+/// Write a changed copy of a TAR archive, compressed like the original.
+pub(crate) fn edit_tar<W: Write>(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    mut out: W,
+    plan: &EditPlan,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<W, RustyRarError> {
+    let source = BufReader::new(ArchiveFile::open(archive_path)?);
+    match format {
+        ArchiveFormat::Tar => {
+            let mut builder = Builder::new(&mut out);
+            edit_tar_stream(source, &mut builder, plan, tracker, cancel)?;
+            builder.finish()?;
+        }
+        ArchiveFormat::TarGz => {
+            let level = Compression::new(plan.level.gzip_level());
+            let mut builder = Builder::new(GzEncoder::new(&mut out, level));
+            edit_tar_stream(
+                MultiGzDecoder::new(source),
+                &mut builder,
+                plan,
+                tracker,
+                cancel,
+            )?;
+            builder.into_inner()?.finish()?;
+        }
+        _ => {
+            let mut encoder = zstd::stream::write::Encoder::new(&mut out, plan.level.zstd_level())?;
+            encoder.include_checksum(true)?;
+            let mut builder = Builder::new(encoder);
+            let source = zstd::stream::read::Decoder::with_buffer(source)?;
+            edit_tar_stream(source, &mut builder, plan, tracker, cancel)?;
+            builder.into_inner()?.finish()?;
+        }
+    }
+    Ok(out)
+}
+
+fn edit_tar_stream<R: Read, W: Write>(
+    source: R,
+    builder: &mut Builder<W>,
+    plan: &EditPlan,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<(), RustyRarError> {
+    let mut archive = Archive::new(source);
+    let mapped = |path: &str| match normalize_archive_entry_path(path) {
+        Ok(norm) if !norm.is_empty() => plan.map(&norm),
+        _ => Mapped::Same, // not listed either; leave it alone
+    };
+    for entry in archive.entries()? {
+        cancel.check()?;
+        let mut entry = entry?;
+        let mut header = entry.header().clone();
+        let kind = header.entry_type();
+        if kind.is_pax_global_extensions() {
+            builder.append(&header, &mut entry)?;
+            continue;
+        }
+        let old_path = entry.path()?.to_string_lossy().into_owned();
+        let path = match mapped(&old_path) {
+            Mapped::Dropped => continue,
+            Mapped::Renamed(new) => new,
+            Mapped::Same => old_path.clone(),
+        };
+        tracker.set_current_file(&path);
+
+        // Times, owners, and attributes that did not fit in the header. The builder writes
+        // names again, and it stores sizes in the header.
+        let mut extra = Vec::new();
+        for record in entry.pax_extensions()?.into_iter().flatten() {
+            let record = record?;
+            let key = record.key_bytes();
+            if !matches!(key, b"path" | b"linkpath" | b"size") && !key.starts_with(b"GNU.sparse") {
+                push_pax_record(&mut extra, key, record.value_bytes());
+            }
+        }
+        if !extra.is_empty() {
+            let mut pax = tar::Header::new_ustar();
+            pax.set_entry_type(EntryType::XHeader);
+            pax.set_path("PaxHeader")?;
+            pax.set_mode(0o644);
+            pax.set_size(extra.len() as u64);
+            pax.set_cksum();
+            builder.append(&pax, extra.as_slice())?;
+        }
+
+        if kind.is_hard_link() || kind.is_symlink() {
+            let link = entry.link_name()?.unwrap_or_default();
+            let mut link = link.to_string_lossy().into_owned();
+            if kind.is_hard_link() {
+                match mapped(&link) {
+                    Mapped::Renamed(new) => link = new,
+                    Mapped::Same => {}
+                    Mapped::Dropped => {
+                        return Err(RustyRarError::InvalidInput(format!(
+                            "'{path}' is a link to '{link}' and would lose its content; \
+                             delete both or neither"
+                        )));
+                    }
+                }
+            }
+            builder.append_link(&mut header, &path, &link)?;
+            continue;
+        }
+        if kind.is_gnu_sparse() {
+            // The entry reads as the complete file, so store it as an ordinary one.
+            let mut plain = tar::Header::new_gnu();
+            plain.set_mode(header.mode().unwrap_or(0o644));
+            plain.set_uid(header.uid().unwrap_or(0));
+            plain.set_gid(header.gid().unwrap_or(0));
+            plain.set_mtime(header.mtime().unwrap_or(0));
+            header = plain;
+        }
+        let size = entry.size();
+        header.set_size(size);
+        let mut data = CountingReader {
+            inner: &mut entry,
+            count: 0,
+        };
+        builder.append_data(&mut header, &path, &mut data)?;
+        if data.count != size {
+            return Err(RustyRarError::Corrupted(format!("'{path}' is truncated")));
+        }
+    }
+    // Reading to the end checks the checksum of the compressed stream.
+    match io::copy(&mut archive.into_inner(), &mut io::sink()) {
+        Err(e) if !is_trailing_garbage(&e) => return Err(RustyRarError::Corrupted(e.to_string())),
+        _ => {}
+    }
+    write_tar_items(builder, &plan.added, tracker, cancel)
+}
+
+struct CountingReader<R> {
+    inner: R,
+    count: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+}
+
+/// `<length> <key>=<value>\n`, where the length includes its own digits.
+fn push_pax_record(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+    let rest = key.len() + value.len() + 3;
+    let mut len = rest + 1;
+    while len != rest + len.to_string().len() {
+        len = rest + len.to_string().len();
+    }
+    out.extend_from_slice(len.to_string().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(key);
+    out.push(b'=');
+    out.extend_from_slice(value);
+    out.push(b'\n');
+}
+
 pub fn extract_tar(
     archive_path: &Path,
     dest_dir: &Path,
@@ -207,7 +374,7 @@ pub fn extract_tar(
             let mut out = session.create(session.claim(&out_name)?)?;
             tracker.set_totals(1, 0);
             tracker.set_current_file(&out_name);
-            let mut decoder = MultiGzDecoder::new(BufReader::new(File::open(archive_path)?));
+            let mut decoder = MultiGzDecoder::new(BufReader::new(ArchiveFile::open(archive_path)?));
             match io::copy(
                 &mut decoder,
                 &mut TrackedWriter::new(&mut out, tracker, cancel),
@@ -239,7 +406,7 @@ pub fn extract_tar(
             })
         }
         ArchiveFormat::Tar => extract_tar_stream(
-            BufReader::new(File::open(archive_path)?),
+            BufReader::new(ArchiveFile::open(archive_path)?),
             session,
             dest_dir,
             format,
@@ -248,7 +415,7 @@ pub fn extract_tar(
             cancel,
         ),
         ArchiveFormat::TarGz => extract_tar_stream(
-            MultiGzDecoder::new(BufReader::new(File::open(archive_path)?)),
+            MultiGzDecoder::new(BufReader::new(ArchiveFile::open(archive_path)?)),
             session,
             dest_dir,
             format,
@@ -257,7 +424,8 @@ pub fn extract_tar(
             cancel,
         ),
         ArchiveFormat::TarZst => {
-            let dec = zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))?;
+            let dec =
+                zstd::stream::read::Decoder::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
             extract_tar_stream(dec, session, dest_dir, format, selected, tracker, cancel)
         }
         _ => Err(RustyRarError::UnsupportedFormat(
@@ -376,7 +544,7 @@ pub fn test_tar(
     cancel.check()?;
     match format {
         ArchiveFormat::Gz => {
-            let mut dec = MultiGzDecoder::new(BufReader::new(File::open(archive_path)?));
+            let mut dec = MultiGzDecoder::new(BufReader::new(ArchiveFile::open(archive_path)?));
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
             let bytes = io::copy(&mut dec, &mut sink)?;
             tracker.inc_files(1);
@@ -391,21 +559,22 @@ pub fn test_tar(
             });
         }
         ArchiveFormat::Tar => test_tar_stream(
-            BufReader::new(File::open(archive_path)?),
+            BufReader::new(ArchiveFile::open(archive_path)?),
             archive_path,
             format,
             tracker,
             cancel,
         ),
         ArchiveFormat::TarGz => test_tar_stream(
-            MultiGzDecoder::new(BufReader::new(File::open(archive_path)?)),
+            MultiGzDecoder::new(BufReader::new(ArchiveFile::open(archive_path)?)),
             archive_path,
             format,
             tracker,
             cancel,
         ),
         ArchiveFormat::TarZst => {
-            let dec = zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))?;
+            let dec =
+                zstd::stream::read::Decoder::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
             test_tar_stream(dec, archive_path, format, tracker, cancel)
         }
         _ => Err(RustyRarError::UnsupportedFormat(
@@ -467,24 +636,25 @@ pub fn preview_tar_or_gz(
     let max_bytes = max_preview_bytes_for_entry(entry_path);
     match format {
         ArchiveFormat::Gz => {
-            let dec = MultiGzDecoder::new(BufReader::new(File::open(archive_path)?));
+            let dec = MultiGzDecoder::new(BufReader::new(ArchiveFile::open(archive_path)?));
             let mut buf = Vec::new();
             dec.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
             let total = buf.len() as u64;
             Ok(build_preview(entry_path, &buf, total))
         }
         ArchiveFormat::Tar => read_tar_entry_preview(
-            BufReader::new(File::open(archive_path)?),
+            BufReader::new(ArchiveFile::open(archive_path)?),
             entry_path,
             max_bytes,
         ),
         ArchiveFormat::TarGz => read_tar_entry_preview(
-            MultiGzDecoder::new(BufReader::new(File::open(archive_path)?)),
+            MultiGzDecoder::new(BufReader::new(ArchiveFile::open(archive_path)?)),
             entry_path,
             max_bytes,
         ),
         ArchiveFormat::TarZst => {
-            let dec = zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))?;
+            let dec =
+                zstd::stream::read::Decoder::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
             read_tar_entry_preview(dec, entry_path, max_bytes)
         }
         _ => Err(RustyRarError::UnsupportedFormat(

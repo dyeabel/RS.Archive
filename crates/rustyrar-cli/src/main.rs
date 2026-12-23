@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    ProgressTracker, create_archive, detect_by_extension, extract_archive, list_archive,
-    preview_entry, test_archive,
+    ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
+    ExtractOptions, ExtractTarget, OperationSummary, ProgressTracker, Sources, create_archive,
+    detect_by_extension, edit_archive, extract_archive, list_archive, preview_entry, test_archive,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -94,6 +94,44 @@ enum Commands {
         /// Replace the output file if it already exists
         #[arg(long)]
         overwrite: bool,
+        /// Split a larger archive into parts of this size, such as 25M or 4G (name.001, name.002, ...)
+        #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+        volume_size: Option<u64>,
+        /// Read the finished archive back and check it against the input files
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Add files or folders to an existing .zip, .7z, .tar, .tar.gz, or .tar.zst archive
+    Add {
+        archive: PathBuf,
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Folder inside the archive to add them to
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(short, long, value_enum, default_value_t = CliLevel::Normal)]
+        level: CliLevel,
+        #[arg(short, long)]
+        password: Option<String>,
+        /// Replace entries that already exist
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Delete entries from an archive, folders with everything in them
+    Delete {
+        archive: PathBuf,
+        #[arg(required = true)]
+        entries: Vec<String>,
+        #[arg(short, long)]
+        password: Option<String>,
+    },
+    /// Rename or move a file or folder inside an archive
+    Rename {
+        archive: PathBuf,
+        from: String,
+        to: String,
+        #[arg(short, long)]
+        password: Option<String>,
     },
     /// Extract an archive (.zip, .rar, .7z, .tar, .tar.gz, .gz, .zst)
     Extract {
@@ -197,12 +235,17 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             password,
             threads,
             overwrite,
+            volume_size,
+            verify,
         } => {
             let resolved_fmt = match format {
                 Some(f) => f.into(),
                 None => detect_by_extension(&output)?,
             };
             let tracker = make_cli_tracker("create");
+            let sources = verify
+                .then(|| Sources::scan(&inputs, &output))
+                .transpose()?;
             let opts = CreateOptions {
                 inputs,
                 output_path: output,
@@ -211,19 +254,58 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 password,
                 threads,
                 overwrite,
+                part_size: volume_size,
             };
             let summary = create_archive(&opts, &tracker, cancel)?;
-            eprintln!();
-            println!(
-                "Created {} ({}) — {} files ({}) in {} ms ({:.2} MB/s)",
-                summary.output_path.display(),
-                summary.format.label(),
-                summary.files_processed,
-                human_bytes(summary.bytes_processed),
-                summary.elapsed_ms,
-                summary.average_speed_mb_s
-            );
-            print_warnings(&summary.warnings);
+            print_summary("Created", &summary);
+            if let Some(sources) = sources {
+                let password = opts.password.as_deref();
+                let safe = sources.verify(&summary.output_path, password, &tracker, cancel)?;
+                eprintln!();
+                for input in opts.inputs.iter().filter(|i| !safe.contains(i)) {
+                    eprintln!(
+                        "warning: '{}' changed while it was packed, or was not packed completely",
+                        input.display()
+                    );
+                }
+                println!("Verified {} of {} inputs", safe.len(), opts.inputs.len());
+                if safe.len() != opts.inputs.len() {
+                    return Err("not every input is safely in the archive".into());
+                }
+            }
+        }
+        Commands::Add {
+            archive,
+            inputs,
+            folder,
+            level,
+            password,
+            overwrite,
+        } => {
+            let edit = ArchiveEdit::Add {
+                inputs,
+                folder,
+                level: level.into(),
+                overwrite,
+            };
+            run_edit("Added to", archive, password, edit, cancel)?;
+        }
+        Commands::Delete {
+            archive,
+            entries,
+            password,
+        } => {
+            let edit = ArchiveEdit::Delete(entries);
+            run_edit("Deleted from", archive, password, edit, cancel)?;
+        }
+        Commands::Rename {
+            archive,
+            from,
+            to,
+            password,
+        } => {
+            let edit = ArchiveEdit::Rename { from, to };
+            run_edit("Renamed in", archive, password, edit, cancel)?;
         }
         Commands::Extract {
             archive,
@@ -258,17 +340,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 }),
             };
             let summary = extract_archive(&opts, threads, &tracker, cancel)?;
-            eprintln!();
-            println!(
-                "Extracted to {} ({}) — {} files ({}) in {} ms ({:.2} MB/s)",
-                summary.output_path.display(),
-                summary.format.label(),
-                summary.files_processed,
-                human_bytes(summary.bytes_processed),
-                summary.elapsed_ms,
-                summary.average_speed_mb_s
-            );
-            print_warnings(&summary.warnings);
+            print_summary("Extracted to", &summary);
         }
         Commands::Test { archive, password } => {
             let tracker = make_cli_tracker("test");
@@ -312,6 +384,56 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
         }
     };
     Ok(())
+}
+
+fn run_edit(
+    what: &str,
+    archive_path: PathBuf,
+    password: Option<String>,
+    edit: ArchiveEdit,
+    cancel: &CancelToken,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let opts = EditOptions {
+        archive_path,
+        password,
+        edit,
+    };
+    let summary = edit_archive(&opts, &make_cli_tracker("edit"), cancel)?;
+    print_summary(what, &summary);
+    Ok(())
+}
+
+/// `25M`, `4G`, `700KB`, or plain bytes.
+fn parse_size(text: &str) -> Result<u64, String> {
+    let upper = text.trim().to_ascii_uppercase();
+    let upper = upper.strip_suffix('B').unwrap_or(&upper);
+    let digits = upper.trim_end_matches(['K', 'M', 'G']);
+    let unit = match &upper[digits.len()..] {
+        "" => 1,
+        "K" => 1 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        _ => return Err("use a size such as 25M or 4G".to_owned()),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| "use a size such as 25M or 4G".to_owned())
+}
+
+fn print_summary(what: &str, summary: &OperationSummary) {
+    eprintln!();
+    println!(
+        "{what} {} ({}) — {} files ({}) in {} ms ({:.2} MB/s)",
+        summary.output_path.display(),
+        summary.format.label(),
+        summary.files_processed,
+        human_bytes(summary.bytes_processed),
+        summary.elapsed_ms,
+        summary.average_speed_mb_s
+    );
+    print_warnings(&summary.warnings);
 }
 
 fn print_warnings(warnings: &[String]) {

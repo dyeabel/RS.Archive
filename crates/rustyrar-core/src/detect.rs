@@ -1,7 +1,7 @@
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use crate::volumes::{ArchiveFile, set_name};
 use crate::{ArchiveFormat, RustyRarError};
 
 /// Detect archive format from magic bytes first, falling back to extension when needed.
@@ -16,6 +16,9 @@ pub fn detect_format(path: &Path) -> Result<ArchiveFormat, RustyRarError> {
 }
 
 pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> {
+    if let Some((whole, _)) = set_name(path) {
+        return detect_by_extension(&whole);
+    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -48,7 +51,7 @@ pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> 
 }
 
 fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, RustyRarError> {
-    let mut f = File::open(path)?;
+    let mut f = ArchiveFile::open(path)?;
     let mut head = [0u8; 512];
     let n = f.read(&mut head)?;
     let buf = &head[..n];
@@ -107,7 +110,7 @@ fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, RustyRarError> 
 }
 
 fn gzip_holds_tar(path: &Path) -> bool {
-    let Ok(f) = File::open(path) else {
+    let Ok(f) = ArchiveFile::open(path) else {
         return false;
     };
     let mut decoder = flate2::read::GzDecoder::new(f);
@@ -116,7 +119,7 @@ fn gzip_holds_tar(path: &Path) -> bool {
 }
 
 fn zstd_holds_tar(path: &Path) -> bool {
-    let Ok(f) = File::open(path) else {
+    let Ok(f) = ArchiveFile::open(path) else {
         return false;
     };
     let Ok(mut decoder) = zstd::stream::read::Decoder::new(f) else {
@@ -140,6 +143,9 @@ fn read_exact_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> bool {
 
 /// Strip archive compound extensions for "Extract to [Folder Name]" mode.
 pub fn archive_folder_stem(path: &Path) -> String {
+    if let Some((whole, _)) = set_name(path) {
+        return archive_folder_stem(&whole);
+    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
