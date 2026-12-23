@@ -1277,22 +1277,54 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
+    // The mode is still there for another try when the first window fails to open.
+    let mode = std::cell::Cell::new(Some(mode));
+    let show = |renderer| {
+        let mut options = eframe::NativeOptions {
+            viewport: viewport.clone(),
+            renderer,
+            ..Default::default()
+        };
+        #[cfg(windows)]
+        {
+            options.wgpu_options.supported_backends = wgpu::Backends::DX12;
+        }
+        let mode = &mode;
+        eframe::run_native(
+            APP_TITLE,
+            options,
+            Box::new(move |cc| {
+                // Windows opens a program that Explorer asked for behind the other windows.
+                #[cfg(windows)]
+                if from_explorer {
+                    cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                let mode = mode.take().ok_or("the window was closed")?;
+                Ok(Box::new(RustyRarApp::new(cc, mode)))
+            }),
+        )
     };
-    eframe::run_native(
-        APP_TITLE,
-        options,
-        Box::new(move |cc| {
-            // Windows opens a program that Explorer asked for behind the other windows.
-            #[cfg(windows)]
-            if from_explorer {
-                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            Ok(Box::new(RustyRarApp::new(cc, mode)))
-        }),
-    )
+    let result = show(eframe::Renderer::Glow);
+    #[cfg(windows)]
+    let result = match result {
+        // Virtual machines and remote desktops may have no OpenGL, but all have DirectX.
+        Err(_) if has_mode(&mode) => show(eframe::Renderer::Wgpu),
+        other => other,
+    };
+    #[cfg(windows)]
+    if let Err(e) = &result {
+        shell::show_error(&format!("RustyRAR could not open its window.\n\n{e}"));
+    }
+    result
+}
+
+/// Whether no window has started to work on it.
+#[cfg(windows)]
+fn has_mode(mode: &std::cell::Cell<Option<LaunchMode>>) -> bool {
+    let value = mode.take();
+    let has = value.is_some();
+    mode.set(value);
+    has
 }
 
 #[cfg(test)]

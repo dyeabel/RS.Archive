@@ -11,7 +11,7 @@ use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IContextMenu2, IShellItemArray,
-    IsUserAnAdmin, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
+    SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DispatchMessageW, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
@@ -120,44 +120,10 @@ fn names(archive: &Path) -> Vec<String> {
     names
 }
 
-/// Windows ignores the COM classes of a user in programs that run as administrator. Explorer never
-/// does, but the machines of GitHub do, so this repeats the test with the rights of Explorer.
-fn run_as_explorer(test: &str) {
-    let tmp = tempfile::tempdir().unwrap();
-    let [script, log, code] = ["run.cmd", "log.txt", "code.txt"].map(|n| tmp.path().join(n));
-    let exe = std::env::current_exe().unwrap();
-    let text = format!(
-        "@set RUSTYRAR_NO_ADMIN=1\r\n@\"{}\" {test} --exact --include-ignored > \"{}\" 2>&1\r\n@echo %errorlevel% > \"{}\"\r\n",
-        exe.display(),
-        log.display(),
-        code.display(),
-    );
-    fs::write(&script, text).unwrap();
-    let started = Command::new("runas")
-        .arg("/trustlevel:0x20000")
-        .arg(format!("cmd /c {}", script.display()))
-        .status()
-        .unwrap();
-    assert!(started.success());
-    let end = Instant::now() + Duration::from_secs(120);
-    let result = loop {
-        match fs::read_to_string(&code) {
-            Ok(text) if text.ends_with('\n') => break text,
-            _ => assert!(Instant::now() < end, "no result: {:?}", fs::read_to_string(&log)),
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    assert_eq!(result.trim(), "0", "{}", fs::read_to_string(&log).unwrap_or_default());
-}
-
 /// Changes the Explorer menu of the current user, so it runs only on request (and in CI).
 #[test]
 #[ignore]
 fn a_selection_becomes_one_archive() {
-    if unsafe { IsUserAnAdmin() }.as_bool() {
-        assert!(std::env::var_os("RUSTYRAR_NO_ADMIN").is_none(), "still an administrator");
-        return run_as_explorer("a_selection_becomes_one_archive");
-    }
     let register = |flag| assert!(Command::new(EXE).arg(flag).status().unwrap().success());
     register("--register");
     let tmp = tempfile::tempdir().unwrap();

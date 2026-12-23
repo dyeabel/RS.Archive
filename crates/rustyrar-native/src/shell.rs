@@ -561,6 +561,13 @@ impl IFileOperationProgressSink_Impl for RecycleOnly_Impl {
     }
 }
 
+/// Tell about an error before there is a window.
+pub fn show_error(text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    // SAFETY: the strings live until the box is closed.
+    unsafe { MessageBoxW(None, &windows::core::HSTRING::from(text), windows::core::w!("RustyRAR"), MB_OK | MB_ICONERROR) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
