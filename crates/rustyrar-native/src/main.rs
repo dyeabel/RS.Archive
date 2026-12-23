@@ -4,6 +4,8 @@
 mod context_menu;
 mod dialogs;
 #[cfg(windows)]
+mod update_install;
+#[cfg(windows)]
 mod updater;
 
 use eframe::egui::{
@@ -336,9 +338,20 @@ enum Prompt {
 enum Event {
     Job(Result<JobOutput, RustyRarError>),
     #[cfg(windows)]
-    Update(Result<updater::UpdateInfo, String>),
-    #[cfg(windows)]
-    InstallerStarted(Result<(), String>),
+    Update(UpdateState),
+}
+
+/// Shown in the settings; a finished download also gets a button in the status bar.
+#[cfg(windows)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading(String),
+    Ready(update_install::Staged),
+    /// This copy cannot replace itself, so the user gets a link.
+    Manual(updater::UpdateInfo),
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -346,6 +359,8 @@ struct SharedState {
     busy: bool,
     current_file: String,
     progress_pct: f32,
+    #[cfg(windows)]
+    update_progress: f32,
     events: Vec<Event>,
 }
 
@@ -376,13 +391,9 @@ struct RustyRarApp {
     #[cfg(windows)]
     ctx_menu_enabled: bool,
     #[cfg(windows)]
-    update_info: Option<updater::UpdateInfo>,
+    update: UpdateState,
     #[cfg(windows)]
-    update_checking: bool,
-    #[cfg(windows)]
-    update_error: Option<String>,
-    #[cfg(windows)]
-    update_available_dot: bool,
+    auto_update: bool,
 
     // Background job state
     ctx: egui::Context,
@@ -434,13 +445,9 @@ impl RustyRarApp {
             #[cfg(windows)]
             ctx_menu_enabled,
             #[cfg(windows)]
-            update_info: None,
+            update: UpdateState::Idle,
             #[cfg(windows)]
-            update_checking: false,
-            #[cfg(windows)]
-            update_error: None,
-            #[cfg(windows)]
-            update_available_dot: false,
+            auto_update: Self::load_setting("auto_update").and_then(|v| v.as_bool()) != Some(false),
             ctx: cc.egui_ctx.clone(),
             status: String::new(),
             last_job: None,
@@ -466,10 +473,13 @@ impl RustyRarApp {
                     overwrite: false,
                 });
             }
-            LaunchMode::Normal(None) => {
-                // Silent background update check on startup
-                #[cfg(windows)]
-                app.trigger_update_check();
+            LaunchMode::Normal(None) => {}
+        }
+        #[cfg(windows)]
+        if matches!(app.mode, LaunchMode::Normal(_)) {
+            thread::spawn(update_install::clean_up);
+            if app.auto_update {
+                app.start_update(false);
             }
         }
         app
@@ -553,7 +563,16 @@ impl RustyRarApp {
         });
     }
 
+    /// A `data` folder beside the program makes it portable: settings stay with it.
+    fn portable_data() -> Option<PathBuf> {
+        let data = std::env::current_exe().ok()?.parent()?.join("data");
+        data.is_dir().then_some(data)
+    }
+
     fn settings_file() -> Option<PathBuf> {
+        if let Some(data) = Self::portable_data() {
+            return Some(data.join("native_settings.json"));
+        }
         #[cfg(windows)]
         {
             return std::env::var_os("LOCALAPPDATA")
@@ -569,26 +588,40 @@ impl RustyRarApp {
         }
     }
 
+    fn load_setting(name: &str) -> Option<serde_json::Value> {
+        let text = std::fs::read_to_string(Self::settings_file()?).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()?
+            .get(name)
+            .cloned()
+    }
+
+    fn save_setting(name: &str, value: serde_json::Value) {
+        let Some(path) = Self::settings_file() else {
+            return;
+        };
+        let mut all: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        all.insert(name.to_owned(), value);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&all) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
     fn load_rar_exe_path() -> Option<String> {
-        let p = Self::settings_file()?;
-        let txt = std::fs::read_to_string(p).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
-        v.get("rar_exe_path")
-            .and_then(|s| s.as_str())
+        Self::load_setting("rar_exe_path")?
+            .as_str()
             .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_owned())
+            .map(str::to_owned)
     }
 
     fn save_rar_exe_path(path: &str) {
-        if let Some(p) = Self::settings_file() {
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let v = serde_json::json!({ "rar_exe_path": path.trim() });
-            if let Ok(s) = serde_json::to_string_pretty(&v) {
-                let _ = std::fs::write(p, s);
-            }
-        }
+        Self::save_setting("rar_exe_path", path.trim().into());
     }
 
     fn detect_rar_exe() -> Option<PathBuf> {
@@ -635,25 +668,56 @@ impl RustyRarApp {
         None
     }
 
+    /// Look for a newer version and, where this copy can replace itself, download it at once.
+    /// An automatic check stays quiet when it fails.
     #[cfg(windows)]
-    fn trigger_update_check(&mut self) {
-        self.run_updater(|| Event::Update(updater::check_for_update()));
-    }
-
-    #[cfg(windows)]
-    fn run_updater(&mut self, work: impl FnOnce() -> Event + Send + 'static) {
-        if self.update_checking {
-            return;
-        }
-        self.update_checking = true;
-        self.update_error = None;
+    fn start_update(&mut self, explicit: bool) {
+        self.update = UpdateState::Checking;
+        self.shared.lock().unwrap().update_progress = 0.0;
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let event = work();
-            shared.lock().unwrap().events.push(event);
-            ctx.request_repaint();
+            let send = |state| {
+                shared.lock().unwrap().events.push(Event::Update(state));
+                ctx.request_repaint();
+            };
+            let run = || -> Result<UpdateState, String> {
+                let info = updater::check_for_update()?;
+                let Some(package) = &info.package else {
+                    return Ok(UpdateState::UpToDate);
+                };
+                let Some(dir) = update_install::target_dir() else {
+                    return Ok(UpdateState::Manual(info));
+                };
+                send(UpdateState::Downloading(info.latest_version.clone()));
+                update_install::stage(&dir, &info.latest_version, package, |done| {
+                    shared.lock().unwrap().update_progress = done;
+                    ctx.request_repaint();
+                })
+                .map(UpdateState::Ready)
+            };
+            send(match run() {
+                Ok(state) => state,
+                Err(e) if explicit => UpdateState::Failed(e),
+                Err(_) => UpdateState::Idle,
+            });
         });
+    }
+
+    #[cfg(windows)]
+    fn restart_to_update(&mut self) {
+        let UpdateState::Ready(staged) = &self.update else {
+            return;
+        };
+        let open: Vec<_> = self
+            .listing
+            .iter()
+            .map(|l| l.archive_path.clone().into_os_string())
+            .collect();
+        match staged.restart(&open) {
+            Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.last_error = Some(e),
+        }
     }
 
     fn poll_shared(&mut self) {
@@ -663,24 +727,7 @@ impl RustyRarApp {
                 Event::Job(Ok(output)) => self.job_finished(output),
                 Event::Job(Err(e)) => self.job_failed(e),
                 #[cfg(windows)]
-                Event::Update(res) => {
-                    self.update_checking = false;
-                    match res {
-                        Ok(info) => {
-                            self.update_available_dot = info.update_available;
-                            self.update_info = Some(info);
-                        }
-                        Err(e) => self.update_error = Some(e),
-                    }
-                }
-                #[cfg(windows)]
-                Event::InstallerStarted(res) => {
-                    self.update_checking = false;
-                    match res {
-                        Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                        Err(e) => self.update_error = Some(e),
-                    }
-                }
+                Event::Update(state) => self.update = state,
             }
         }
     }
@@ -1092,7 +1139,7 @@ impl RustyRarApp {
                     #[cfg(not(windows))]
                     let set_lbl = "Settings";
                     #[cfg(windows)]
-                    let set_lbl = if self.update_available_dot { "Settings*" } else { "Settings" };
+                    let set_lbl = if matches!(self.update, UpdateState::Ready(_) | UpdateState::Manual(_)) { "Settings*" } else { "Settings" };
                     if Self::toolbar_btn(ui, set_lbl, "⚙", Color32::from_rgb(156, 163, 175), true) {
                         self.show_settings = true;
                     }
@@ -1183,6 +1230,14 @@ impl RustyRarApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("Made by Sujal🌸").small().weak());
+                        #[cfg(windows)]
+                        if let UpdateState::Ready(staged) = &self.update {
+                            let label = format!("Restart to Update to v{}", staged.version);
+                            let button = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT);
+                            if ui.add_enabled(!busy, button).clicked() {
+                                self.restart_to_update();
+                            }
+                        }
                     });
                 });
             });
@@ -1532,39 +1587,59 @@ impl RustyRarApp {
                             ui.strong("Updates");
                             ui.label(RichText::new(format!("Current: v{APP_VERSION}")).weak());
                             if ui
-                                .add_enabled(!self.update_checking, egui::Button::new("Check now"))
+                                .add_enabled(
+                                    !matches!(
+                                        self.update,
+                                        UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Ready(_)
+                                    ),
+                                    egui::Button::new("Check now"),
+                                )
                                 .clicked()
                             {
-                                self.trigger_update_check();
+                                self.start_update(true);
                             }
                         });
-                        if self.update_checking {
-                            ui.label(RichText::new("Contacting GitHub Releases...").weak());
-                        } else if let Some(err) = &self.update_error {
-                            ui.label(RichText::new(err).color(Color32::from_rgb(248, 113, 113)).small());
-                        } else if let Some(info) = self.update_info.clone() {
-                            if info.update_available {
-                                ui.label(
-                                    RichText::new(format!("New version v{} available!", info.latest_version))
-                                        .color(ACCENT)
-                                        .strong(),
-                                );
-                                if let (Some(url), Some(name)) = (info.installer_url, info.installer_name) {
-                                    if ui.button("Download & Install Update").clicked() {
-                                        self.run_updater(move || {
-                                            Event::InstallerStarted(
-                                                updater::download_and_launch_installer(&url, &name),
-                                            )
-                                        });
-                                    }
-                                }
-                                ui.hyperlink_to("Open the release page", info.release_url);
-                            } else {
+                        if ui
+                            .checkbox(&mut self.auto_update, "Download updates automatically")
+                            .changed()
+                        {
+                            Self::save_setting("auto_update", self.auto_update.into());
+                        }
+                        let mut restart = false;
+                        match &self.update {
+                            UpdateState::Idle => {}
+                            UpdateState::Checking => {
+                                ui.label(RichText::new("Checking GitHub Releases...").weak());
+                            }
+                            UpdateState::UpToDate => {
                                 ui.label(
                                     RichText::new("You are on the latest version.")
                                         .color(Color32::from_rgb(89, 195, 123)),
                                 );
                             }
+                            UpdateState::Downloading(version) => {
+                                let done = self.shared.lock().unwrap().update_progress;
+                                ui.label(format!("Downloading v{version}..."));
+                                ui.add(egui::ProgressBar::new(done.min(1.0)).fill(ACCENT).show_percentage());
+                            }
+                            UpdateState::Ready(staged) => {
+                                let label = format!("Restart to Update to v{}", staged.version);
+                                restart = ui.add_enabled(!busy, egui::Button::new(label)).clicked();
+                            }
+                            UpdateState::Manual(info) => {
+                                ui.label(
+                                    RichText::new(format!("New version v{} available!", info.latest_version))
+                                        .color(ACCENT)
+                                        .strong(),
+                                );
+                                ui.hyperlink_to("Open the release page", &info.release_url);
+                            }
+                            UpdateState::Failed(e) => {
+                                ui.label(RichText::new(e).color(ERROR_COLOR).small());
+                            }
+                        }
+                        if restart {
+                            self.restart_to_update();
                         }
                         ui.separator();
                     }
@@ -1595,6 +1670,16 @@ impl eframe::App for RustyRarApp {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if let [first, rest @ ..] = &args[..] {
+            if first == update_install::APPLY_UPDATE {
+                update_install::apply(rest);
+                return Ok(());
+            }
+        }
+    }
     let mode = parse_launch_mode();
     let is_quick = matches!(
         mode,

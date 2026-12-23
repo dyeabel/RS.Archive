@@ -25,7 +25,6 @@ import {
   getQuickPlaces,
   getStartupAction,
   getStartupArchive,
-  installUpdate,
   isArchiveFile,
   listArchive,
   listDiskDirectory,
@@ -151,7 +150,6 @@ export function App() {
   const [appVersion, setAppVersion] = useState("0.3.1");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [dropHover, setDropHover] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -1106,7 +1104,6 @@ export function App() {
           appVersion={appVersion}
           updateInfo={updateInfo}
           checkingUpdate={checkingUpdate}
-          installingUpdate={installingUpdate}
           updateError={updateError}
           onCheckUpdate={async () => {
             setCheckingUpdate(true);
@@ -1118,17 +1115,6 @@ export function App() {
               setUpdateError(String((err as { message?: string })?.message ?? err));
             } finally {
               setCheckingUpdate(false);
-            }
-          }}
-          onInstallUpdate={async () => {
-            if (!updateInfo?.installerUrl || !updateInfo.installerName) return;
-            setInstallingUpdate(true);
-            setUpdateError(null);
-            try {
-              await installUpdate(updateInfo.installerUrl, updateInfo.installerName);
-            } catch (err) {
-              setUpdateError(String((err as { message?: string })?.message ?? err));
-              setInstallingUpdate(false);
             }
           }}
         />

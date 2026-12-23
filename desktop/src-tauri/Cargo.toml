@@ -26,9 +26,4 @@ tokio.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-minisign-verify = "0.3"
 winreg = "0.55"
-
-[dev-dependencies]
-minisign = "0.11"
-minisign-verify = "0.3"

@@ -1,5 +1,6 @@
 mod context_menu;
-/// The same file as in the native GUI, so that update security is fixed in one place.
+/// Shared with the native GUI. This GUI only links to a new version, so it never uses the package.
+#[allow(dead_code)]
 #[path = "../../../crates/rustyrar-native/src/updater.rs"]
 mod updater;
 
@@ -502,23 +503,6 @@ async fn check_for_update_cmd() -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
-async fn install_update_cmd(
-    app: AppHandle,
-    installer_url: String,
-    installer_name: String,
-) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        updater::download_and_launch_installer(&installer_url, &installer_name)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    // Exit cleanly so the silent installer can replace the binaries in-place.
-    app.exit(0);
-    Ok(())
-}
-
-#[tauri::command]
 fn set_window_mode_cmd(app: AppHandle, compact: bool) -> Result<(), String> {
     let win = app
         .get_webview_window("main")
@@ -695,7 +679,6 @@ pub fn run_with_action(
             set_context_menu_enabled_cmd,
             get_app_version_cmd,
             check_for_update_cmd,
-            install_update_cmd,
             set_window_mode_cmd,
             open_folder_cmd,
             is_archive_file_cmd,

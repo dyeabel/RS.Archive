@@ -5,7 +5,7 @@
 <p align="center"><b>A fast, memory-safe archive manager for Windows and Linux.</b><br>
 Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
 
-<p align="center">Based on <a href="https://github.com/Sujalx77/Rustyrar">RustyRAR by Sujalx7</a>, continued here with fixes for data loss, crashes, and unsigned updates.</p>
+<p align="center">Based on <a href="https://github.com/Sujalx77/Rustyrar">RustyRAR by Sujalx7</a>, continued here with fixes for data loss and crashes.</p>
 
 <p align="center">
   <a href="https://github.com/dyeabel/Rustyrar/releases/latest"><img src="https://img.shields.io/github/v/release/dyeabel/Rustyrar?label=version&color=c2410c" alt="Latest release"></a>
@@ -29,7 +29,7 @@ Get the installer or the portable ZIP from the **[latest release](https://github
 </div>
 
 > [!IMPORTANT]
-> RustyRAR is published only here on [GitHub Releases](https://github.com/dyeabel/Rustyrar/releases). The installer runs per-user without requiring administrator privileges, adds Start Menu shortcuts, registers **"Open with RustyRAR"** in Windows Explorer, and supports **in-app updates that are verified by a signature**.
+> RustyRAR is published only here on [GitHub Releases](https://github.com/dyeabel/Rustyrar/releases). The installer runs per-user without requiring administrator privileges, adds Start Menu shortcuts, registers **"Open with RustyRAR"** in Windows Explorer, and updates itself. The portable ZIP runs from any folder: unpack it and start `rustyrar-desktop.exe`. It updates itself too, and its settings stay in the `data` folder beside it.
 
 <table align="center">
   <tr>
@@ -53,7 +53,7 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 ## Why RustyRAR
 
 - **Clean, non-freezing UI.** Compression, extraction, previews, and integrity checks run off the UI thread with instant **Pause / Resume** and cooperative **Cancel**.
-- **Built-in one-click updates.** RustyRAR checks GitHub Releases silently on startup, notifies you in the title bar when a new version is available, and updates itself in-place from **Settings -> Updates**.
+- **Built-in updates.** RustyRAR downloads a new version in the background and installs it when you click **Restart to Update**. If the installation fails, the previous version stays. You can turn automatic downloads off in **Settings**.
 - **Supported archives only.** The disk browser hides unrelated files (images, videos, etc.) so folders stay focused on archives you can open and extract.
 - **Quick Look preview.** Inspect text, source code, images, or binary hex dumps right inside an archive before extracting.
 - **Drag and drop both ways.** Drop archives to open them, drop files/folders to compress them, or drag selected archive entries straight out to Windows Explorer.
@@ -110,8 +110,8 @@ The native desktop app uses eframe on Wayland or X11. It has its own Cargo
 workspace. Build it from the repository root with stable Rust, a C/C++ toolchain,
 pkg-config and the development files for bzip2 and xkbcommon. At runtime use
 an OpenGL driver and xdg-desktop-portal with a file chooser backend (e.g.
-xdg-desktop-portal-kde on Plasma). Windows Explorer integration and the Windows
-installer updater are unavailable on Linux.
+xdg-desktop-portal-kde on Plasma). Windows Explorer integration and
+updates are unavailable on Linux.
 
 ```sh
 cargo build --release --locked --manifest-path crates/rustyrar-native/Cargo.toml
@@ -154,20 +154,15 @@ The alternative Tauri GUI in `desktop/` also needs Node.js: run `npm ci` and `np
 ## Releasing
 
 1. Set the new version in `Cargo.toml`, `crates/rustyrar-native/Cargo.toml`, `desktop/package.json`, `desktop/src-tauri/tauri.conf.json`, and `scripts/installer.nsi`.
-2. Push a tag such as `v0.4.0`. The **Release** workflow tests, builds, signs, and publishes it.
+2. Push a tag such as `v0.4.0`. The **Release** workflow tests, builds, and publishes it.
 
-The app installs an update only when it is signed with the key whose public half is in `crates/rustyrar-native/src/update-key.pub`. While that file is empty, the app only links to the release page. To create the key pair, run:
+Each release contains `windows-x64-portable.json` with the version, the address of the portable ZIP, and its SHA-256 hash. The app reads this file from the latest release over HTTPS and installs the ZIP only when the hash matches. The files are not signed, so anyone who can publish releases here can update every installed copy. Protect the GitHub account with two-factor authentication.
 
-```powershell
-$env:UPDATE_KEY_PASSWORD = Read-Host -MaskInput "Password for the signing key"
-cargo run --manifest-path crates/rustyrar-native/Cargo.toml --example release_key -- keygen C:\safe\place\rustyrar.key
-```
-
-Store the content of the key file as the repository secret `UPDATE_SECRET_KEY` and its password as `UPDATE_KEY_PASSWORD`. Back up both: without them, installed copies cannot be updated.
+To rehearse an update, set `RUSTYRAR_UPDATE_FEED` to the address of your own feed file. Only debug builds read it.
 
 ## Privacy
 
-RustyRAR runs 100% offline with zero accounts, analytics, or telemetry. It connects online only to check `github.com/dyeabel/Rustyrar/releases/latest` for updates (and to download the official installer when you click **Update now**).
+RustyRAR runs 100% offline with zero accounts, analytics, or telemetry. It connects only to `github.com/dyeabel/Rustyrar` to check for a new version and download it. With **Download updates automatically** turned off, it connects only when you click **Check now**.
 
 ## Acknowledgements
 

@@ -122,10 +122,6 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
   return invoke<UpdateInfo>("check_for_update_cmd");
 }
 
-export async function installUpdate(installerUrl: string, installerName: string): Promise<void> {
-  return invoke<void>("install_update_cmd", { installerUrl, installerName });
-}
-
 export async function setWindowMode(compact: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("set_window_mode_cmd", { compact });

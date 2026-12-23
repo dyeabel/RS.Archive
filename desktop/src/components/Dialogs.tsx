@@ -532,10 +532,8 @@ interface SettingsDialogProps {
   appVersion: string;
   updateInfo: UpdateInfo | null;
   checkingUpdate: boolean;
-  installingUpdate: boolean;
   updateError: string | null;
   onCheckUpdate: () => Promise<void>;
-  onInstallUpdate: () => Promise<void>;
 }
 
 export function SettingsDialog({
@@ -550,10 +548,8 @@ export function SettingsDialog({
   appVersion,
   updateInfo,
   checkingUpdate,
-  installingUpdate,
   updateError,
   onCheckUpdate,
-  onInstallUpdate,
 }: SettingsDialogProps) {
   const [savingCtx, setSavingCtx] = useState(false);
   const [ctxErr, setCtxErr] = useState<string | null>(null);
@@ -660,28 +656,23 @@ export function SettingsDialog({
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={checkingUpdate || installingUpdate}
+                  disabled={checkingUpdate}
                   onClick={() => void onCheckUpdate()}
                 >
                   {checkingUpdate ? "Checking…" : "Check now"}
                 </Button>
-                {updateInfo?.updateAvailable && updateInfo.installerUrl && updateInfo.installerName ? (
-                  <Button
-                    size="sm"
-                    disabled={installingUpdate}
-                    onClick={() => void onInstallUpdate()}
+                {updateInfo?.updateAvailable ? (
+                  <a
+                    href={updateInfo.releaseUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[12px] text-[var(--rr-signal)] hover:underline"
                   >
-                    {installingUpdate ? "Updating…" : "Update now"}
-                  </Button>
+                    Open the release page
+                  </a>
                 ) : null}
               </div>
             </div>
-
-            {updateInfo?.updateAvailable && updateInfo.notes ? (
-              <div className="max-h-24 overflow-y-auto rounded-[var(--rr-r-8)] border border-[var(--rr-line)] bg-[var(--rr-surface)] p-2.5 text-[11px] whitespace-pre-wrap text-[var(--rr-text-muted)]">
-                {updateInfo.notes.slice(0, 600)}
-              </div>
-            ) : null}
 
             {updateError ? (
               <Alert variant="destructive">

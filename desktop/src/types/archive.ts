@@ -163,8 +163,4 @@ export interface UpdateInfo {
   latestVersion: string;
   updateAvailable: boolean;
   releaseUrl: string;
-  notes: string;
-  installerUrl: string | null;
-  installerName: string | null;
-  installerSize: number | null;
 }

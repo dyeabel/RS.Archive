@@ -39,8 +39,6 @@ jobs:
       - run: cargo test --locked --manifest-path $env:NATIVE
       - run: cargo build --release --locked -p rustyrar-cli
       - run: cargo build --release --locked --manifest-path $env:NATIVE
-      # Built before the signing key is present, so that no build script can see the key.
-      - run: cargo build --locked --manifest-path $env:NATIVE --example release_key
 
       - name: Package
         run: |
@@ -54,19 +52,18 @@ jobs:
           makensis /DAPP_VERSION=$env:VERSION "/DOUT_FILE=$pwd\out\$name-setup.exe" scripts\installer.nsi
           if ($LASTEXITCODE) { throw 'makensis failed' }
           Copy-Item target\release\rustyrar.exe, crates\rustyrar-native\target\release\rustyrar-desktop.exe, README.md, LICENSE portable
-          Compress-Archive portable\* "out\$name.zip"
-
-      - name: Sign
-        env:
-          UPDATE_SECRET_KEY: ${{ github.ref_type == 'tag' && secrets.UPDATE_SECRET_KEY || '' }}
-          UPDATE_KEY_PASSWORD: ${{ github.ref_type == 'tag' && secrets.UPDATE_KEY_PASSWORD || '' }}
-        run: |
-          if ($env:GITHUB_REF_TYPE -ne 'tag') { 'Test build: not signed.'; exit 0 }
-          if (-not (Get-Content crates/rustyrar-native/src/update-key.pub)) {
-            '::warning::No update key is embedded. Users will have to download this release by hand.'; exit 0
-          }
-          & crates/rustyrar-native/target/debug/examples/release_key.exe sign "out/RustyRAR-v$env:VERSION-windows-x64-setup.exe" $env:VERSION
-          exit $LASTEXITCODE
+          # The empty data folder makes the unpacked copy portable: its settings stay in it.
+          New-Item -ItemType Directory portable\data | Out-Null
+          [IO.Compression.ZipFile]::CreateFromDirectory("$pwd\portable", "$pwd\out\$name-portable.zip")
+          # The app reads this feed from the latest release.
+          $zip = Get-Item "out\$name-portable.zip"
+          [ordered]@{
+            version    = $env:VERSION
+            url        = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/$($zip.Name)"
+            sha256hash = (Get-FileHash $zip).Hash.ToLower()
+            size       = $zip.Length
+          } | ConvertTo-Json | Set-Content out\windows-x64-portable.json
+          Get-Content out\windows-x64-portable.json
 
       - name: Checksums
         run: |
