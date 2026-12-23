@@ -1,5 +1,0 @@
-[target.x86_64-pc-windows-gnu]
-rustflags = [
-  "-C", "link-self-contained=yes",
-  "-L", "C:/Users/RAJESH~1/AppData/Local/Programs/rust-gnu-win32-libs",
-]

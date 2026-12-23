@@ -96,6 +96,8 @@ pub struct ProgressTracker {
     bytes_total: AtomicU64,
     last_emit_ms: AtomicU64,
     paused: AtomicBool,
+    output_limit: AtomicU64,
+    limit_hit: AtomicBool,
     current_file: std::sync::Mutex<String>,
     callback: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
 }
@@ -116,6 +118,8 @@ impl ProgressTracker {
             bytes_total: AtomicU64::new(bytes_total),
             last_emit_ms: AtomicU64::new(0),
             paused: AtomicBool::new(false),
+            output_limit: AtomicU64::new(u64::MAX),
+            limit_hit: AtomicBool::new(false),
             current_file: std::sync::Mutex::new(String::new()),
             callback: Arc::new(callback),
         }
@@ -133,6 +137,27 @@ impl ProgressTracker {
     pub fn set_totals(&self, files_total: u64, bytes_total: u64) {
         self.files_total.store(files_total, Ordering::Relaxed);
         self.bytes_total.store(bytes_total, Ordering::Relaxed);
+    }
+
+    pub fn set_output_limit(&self, bytes: u64) {
+        self.output_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The configured limit, if an operation ran into it.
+    pub fn limit_hit(&self) -> Option<u64> {
+        self.limit_hit
+            .load(Ordering::Relaxed)
+            .then(|| self.output_limit.load(Ordering::Relaxed))
+    }
+
+    /// Fail when writing `next` more bytes would exceed the output limit.
+    pub fn reserve_output(&self, next: u64) -> io::Result<()> {
+        let done = self.bytes_done.load(Ordering::Relaxed);
+        if done.saturating_add(next) > self.output_limit.load(Ordering::Relaxed) {
+            self.limit_hit.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("output size limit reached"));
+        }
+        Ok(())
     }
 
     pub fn set_current_file(&self, name: impl Into<String>) {
@@ -228,6 +253,11 @@ impl ProgressTracker {
     }
 }
 
+/// Must not be `ErrorKind::Interrupted`: `io::copy` and `write_all` retry that kind forever.
+fn cancelled_io() -> io::Error {
+    io::Error::other("operation cancelled")
+}
+
 /// Reader wrapper that tracks processed bytes and aborts promptly on cancellation.
 pub struct TrackedReader<'a, R> {
     inner: R,
@@ -249,7 +279,7 @@ impl<R: Read> Read for TrackedReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.cancel
             .wait_if_paused()
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "operation cancelled"))?;
+            .map_err(|_| cancelled_io())?;
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.tracker.inc_bytes(n as u64);
@@ -283,7 +313,8 @@ impl<W: Write> Write for TrackedWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.cancel
             .wait_if_paused()
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "operation cancelled"))?;
+            .map_err(|_| cancelled_io())?;
+        self.tracker.reserve_output(buf.len() as u64)?;
         let n = self.inner.write(buf)?;
         if n > 0 {
             self.tracker.inc_bytes(n as u64);

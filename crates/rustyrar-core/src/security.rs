@@ -22,6 +22,13 @@ pub fn sanitize_extract_path(dest_root: &Path, raw_entry_path: &str) -> Result<P
 
     let mut out = dest_root.to_path_buf();
     for segment in rel.split('/') {
+        let segment = &*windows_safe_segment(segment);
+        if segment.is_empty() {
+            return Err(RustyRarError::UnsafePath {
+                entry: raw_entry_path.to_owned(),
+                reason: "file name consists only of dots and spaces".to_owned(),
+            });
+        }
         if is_windows_reserved_name(segment) {
             return Err(RustyRarError::UnsafePath {
                 entry: raw_entry_path.to_owned(),
@@ -154,15 +161,36 @@ pub fn verify_contained_path(
     Ok(())
 }
 
+/// Windows cannot store some characters in names. A colon is the dangerous one: `a.txt:b` would
+/// silently write into a hidden alternate data stream. Trailing dots and spaces get dropped.
+fn windows_safe_segment(segment: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows) {
+        return segment.into();
+    }
+    let bad = |c: char| c < ' ' || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    if trimmed.contains(bad) {
+        trimmed.replace(bad, "_").into()
+    } else {
+        trimmed.into()
+    }
+}
+
 fn is_windows_reserved_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
-    let upper = stem.to_ascii_uppercase();
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end();
+    let upper = stem
+        .to_ascii_uppercase()
+        .replace('\u{b9}', "1")
+        .replace('\u{b2}', "2")
+        .replace('\u{b3}', "3");
     matches!(
         upper.as_str(),
         "CON"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
             | "COM1"
             | "COM2"
             | "COM3"

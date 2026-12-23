@@ -91,6 +91,9 @@ enum Commands {
         password: Option<String>,
         #[arg(short = 'j', long, default_value_t = 0)]
         threads: usize,
+        /// Replace the output file if it already exists
+        #[arg(long)]
+        overwrite: bool,
     },
     /// Extract an archive (.zip, .rar, .7z, .tar, .tar.gz, .gz, .zst)
     Extract {
@@ -113,6 +116,9 @@ enum Commands {
         overwrite: bool,
         #[arg(short = 'j', long, default_value_t = 0)]
         threads: usize,
+        /// Stop after writing this many MB (0 = unlimited; default: archive-bomb guard)
+        #[arg(long, value_name = "MB")]
+        max_size: Option<u64>,
     },
     /// Verify archive integrity and checksums
     Test {
@@ -190,6 +196,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             level,
             password,
             threads,
+            overwrite,
         } => {
             let resolved_fmt = match format {
                 Some(f) => f.into(),
@@ -203,6 +210,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 level: level.into(),
                 password,
                 threads,
+                overwrite,
             };
             let summary = create_archive(&opts, &tracker, cancel)?;
             eprintln!();
@@ -215,6 +223,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 summary.elapsed_ms,
                 summary.average_speed_mb_s
             );
+            print_warnings(&summary.warnings);
         }
         Commands::Extract {
             archive,
@@ -225,6 +234,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             password,
             overwrite,
             threads,
+            max_size,
         } => {
             let target = if let Some(dir) = output {
                 ExtractTarget::Custom(dir)
@@ -242,6 +252,10 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 password,
                 selected_entries: entries,
                 overwrite,
+                max_output_bytes: max_size.map(|mb| match mb {
+                    0 => u64::MAX,
+                    mb => mb.saturating_mul(1024 * 1024),
+                }),
             };
             let summary = extract_archive(&opts, threads, &tracker, cancel)?;
             eprintln!();
@@ -254,6 +268,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 summary.elapsed_ms,
                 summary.average_speed_mb_s
             );
+            print_warnings(&summary.warnings);
         }
         Commands::Test { archive, password } => {
             let tracker = make_cli_tracker("test");
@@ -297,6 +312,12 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
         }
     };
     Ok(())
+}
+
+fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
 }
 
 fn make_cli_tracker(op: &str) -> ProgressTracker {

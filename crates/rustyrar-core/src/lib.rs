@@ -2,6 +2,7 @@ pub mod detect;
 pub mod formats;
 pub mod model;
 pub mod ops;
+pub mod output;
 pub mod preview;
 pub mod progress;
 pub mod security;
@@ -17,6 +18,7 @@ pub use ops::{
     create_archive, extract_archive, list_archive, preview_entry, resolve_extract_destination,
     test_archive,
 };
+pub use output::unique_path;
 pub use progress::{CancelToken, ProgressEvent, ProgressTracker};
 pub use security::{normalize_archive_entry_path, sanitize_extract_path};
 
@@ -54,6 +56,12 @@ pub enum RustyRarError {
 
     #[error("invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("the archive is damaged: {0}")]
+    Corrupted(String),
+
+    #[error("stopped: the archive expands to more than {} MB, which looks like an archive bomb", .0 / (1024 * 1024))]
+    SizeLimit(u64),
 
     #[error("operation cancelled by user")]
     Cancelled,

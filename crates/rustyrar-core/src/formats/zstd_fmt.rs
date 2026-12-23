@@ -1,16 +1,16 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 use tar::Builder;
 
+use crate::RustyRarError;
 use crate::formats::{build_listing, collect_input_items, make_entry, tar_fmt::write_tar_items};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
 };
+use crate::output::{ExtractSession, PendingArchive, modified_of};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
-use crate::security::sanitize_extract_path;
-use crate::RustyRarError;
 
 pub fn list_zst(path: &Path) -> Result<ArchiveListing, RustyRarError> {
     let archive_size = fs::metadata(path)?.len();
@@ -34,9 +34,11 @@ pub fn list_zst(path: &Path) -> Result<ArchiveListing, RustyRarError> {
 ///   through a multi-threaded `zstd::Encoder`.
 /// - When compressing a single file to `.zst`, writes a standard single-stream `.zst` frame using
 ///   Zstandard's native worker thread pool (`multithread(threads)`).
+#[allow(clippy::too_many_arguments)]
 pub fn create_zst(
     inputs: &[std::path::PathBuf],
     output_path: &Path,
+    overwrite: bool,
     format: ArchiveFormat,
     level: CompressionLevel,
     threads: usize,
@@ -44,9 +46,6 @@ pub fn create_zst(
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
 
     let worker_count = if threads == 0 {
         std::thread::available_parallelism()
@@ -56,7 +55,7 @@ pub fn create_zst(
         threads as u32
     };
 
-    let use_tar = format == ArchiveFormat::TarZst || inputs.len() > 1 || inputs[0].is_dir();
+    let use_tar = format == ArchiveFormat::TarZst || inputs.len() != 1 || inputs[0].is_dir();
 
     if !use_tar {
         let src = &inputs[0];
@@ -64,13 +63,15 @@ pub fn create_zst(
         tracker.set_totals(1, total);
         tracker.set_current_file(src.file_name().unwrap_or_default().to_string_lossy());
 
-        let out_file = BufWriter::new(File::create(output_path)?);
-        let mut encoder = zstd::stream::write::Encoder::new(out_file, level.zstd_level())?;
+        let output = PendingArchive::begin(output_path, overwrite)?;
+        let mut encoder = zstd::stream::write::Encoder::new(output.writer(), level.zstd_level())?;
+        encoder.include_checksum(true)?;
         let _ = encoder.multithread(worker_count);
 
         let mut reader = TrackedReader::new(BufReader::new(File::open(src)?), tracker, cancel);
         io::copy(&mut reader, &mut encoder)?;
-        encoder.finish()?;
+        encoder.finish()?.flush()?;
+        output.commit(modified_of(src))?;
         tracker.inc_files(1);
         tracker.finish();
 
@@ -82,21 +83,22 @@ pub fn create_zst(
             bytes_processed: total,
             elapsed_ms: snap.elapsed_ms,
             average_speed_mb_s: snap.speed_mb_s,
+            warnings: Vec::new(),
         });
     }
 
-    let (items, total_bytes) = collect_input_items(inputs)?;
-    let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
-    tracker.set_totals(file_count, total_bytes);
+    let input = collect_input_items(inputs, output_path)?;
+    tracker.set_totals(input.file_count(), input.total_bytes);
 
-    let out_file = BufWriter::new(File::create(output_path)?);
-    let mut encoder = zstd::stream::write::Encoder::new(out_file, level.zstd_level())?;
+    let output = PendingArchive::begin(output_path, overwrite)?;
+    let mut encoder = zstd::stream::write::Encoder::new(output.writer(), level.zstd_level())?;
+    encoder.include_checksum(true)?;
     let _ = encoder.multithread(worker_count);
 
     let mut builder = Builder::new(encoder);
-    write_tar_items(&mut builder, &items, tracker, cancel)?;
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
+    write_tar_items(&mut builder, &input.items, tracker, cancel)?;
+    builder.into_inner()?.finish()?.flush()?;
+    output.commit(None)?;
 
     tracker.finish();
     let snap = tracker.snapshot();
@@ -107,6 +109,7 @@ pub fn create_zst(
         bytes_processed: snap.bytes_done,
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
+        warnings: input.warnings,
     })
 }
 
@@ -118,24 +121,20 @@ pub fn extract_zst(
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    fs::create_dir_all(dest_dir)?;
+    let session = ExtractSession::new(archive_path, dest_dir, overwrite)?;
 
     let out_name = zst_inner_name(archive_path);
-    let target = sanitize_extract_path(dest_dir, &out_name)?;
-    if target.exists() && !overwrite {
-        return Err(RustyRarError::AlreadyExists(target.display().to_string()));
-    }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let mut out = session.create(session.claim(&out_name)?)?;
 
-    tracker.set_totals(1, fs::metadata(archive_path)?.len());
+    tracker.set_totals(1, 0);
     tracker.set_current_file(&out_name);
 
     let mut decoder = zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))?;
-    let mut writer = TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
-    io::copy(&mut decoder, &mut writer)?;
-    writer.flush()?;
+    io::copy(
+        &mut decoder,
+        &mut TrackedWriter::new(&mut out, tracker, cancel),
+    )?;
+    out.commit(modified_of(archive_path))?;
 
     tracker.inc_files(1);
     tracker.finish();
@@ -147,6 +146,7 @@ pub fn extract_zst(
         bytes_processed: snap.bytes_done,
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
+        warnings: session.into_warnings(),
     })
 }
 

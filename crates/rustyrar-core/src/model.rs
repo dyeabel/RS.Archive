@@ -138,7 +138,7 @@ pub struct ArchiveEntry {
     pub compressed_size: Option<u64>,
     /// Savings ratio percentage (0.0..=100.0) when packed size is known.
     pub ratio: Option<f64>,
-    /// ISO-8601 UTC timestamp if present in archive metadata.
+    /// Local time (`YYYY-MM-DD HH:MM:SS`) if present in archive metadata.
     pub modified: Option<String>,
     pub encrypted: bool,
     pub method: Option<String>,
@@ -172,6 +172,9 @@ pub struct CreateOptions {
     pub password: Option<String>,
     /// Number of worker threads (0 = automatic via rayon/num_cpus).
     pub threads: usize,
+    /// Replace an existing file at `output_path`; otherwise creation fails.
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// Options for extracting an archive.
@@ -184,6 +187,10 @@ pub struct ExtractOptions {
     /// Optional subset of normalized archive entry paths; empty means extract all.
     pub selected_entries: Vec<String>,
     pub overwrite: bool,
+    /// Stop after writing this many bytes. `None` applies the archive-bomb guard,
+    /// `Some(u64::MAX)` disables it.
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
 }
 
 /// Result summary after an extraction or creation operation.
@@ -196,6 +203,9 @@ pub struct OperationSummary {
     pub bytes_processed: u64,
     pub elapsed_ms: u64,
     pub average_speed_mb_s: f64,
+    /// Entries that were skipped or renamed, for the user to read.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Result of archive integrity testing.

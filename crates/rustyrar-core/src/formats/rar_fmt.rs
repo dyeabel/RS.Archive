@@ -1,14 +1,20 @@
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
+use std::io::Write;
 use std::path::Path;
 use unrar::Archive;
 
-use crate::formats::{build_listing, format_unix_timestamp, make_entry, matches_selection};
+use crate::RustyRarError;
+use crate::formats::{build_listing, make_entry, matches_selection};
 use crate::model::{ArchiveFormat, ArchiveListing, OperationSummary, PreviewContent, TestSummary};
+use crate::output::{ExtractSession, dos_time, format_time};
 use crate::preview::build_preview;
 use crate::progress::{CancelToken, ProgressTracker};
-use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
-use crate::RustyRarError;
+use crate::security::normalize_archive_entry_path;
+
+// UnRAR uses the registry and crypto API, but `unrar_sys` does not link their library itself.
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {}
 
 pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
     let open = match password {
@@ -24,7 +30,7 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
         let raw_name = entry.filename.to_string_lossy().into_owned();
         if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
             if !norm.is_empty() {
-                let modified = format_unix_timestamp(entry.file_time as u64);
+                let modified = dos_time(entry.file_time).map(format_time);
                 entries.push(make_entry(
                     &norm,
                     entry.is_directory(),
@@ -53,7 +59,7 @@ pub fn extract_rar(
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    fs::create_dir_all(dest_dir)?;
+    let session = ExtractSession::new(archive_path, dest_dir, overwrite)?;
 
     // Quick pass for totals when unencrypted headers are readable
     if let Ok(listing) = list_rar(archive_path, password) {
@@ -73,6 +79,8 @@ pub fn extract_rar(
         let is_dir = entry.is_directory();
         let unpacked_size = entry.unpacked_size;
         let encrypted = entry.is_encrypted();
+        let modified = dos_time(entry.file_time);
+        let attributes = entry.file_attr;
 
         if encrypted && password.is_none() {
             return Err(RustyRarError::PasswordRequired);
@@ -84,30 +92,51 @@ pub fn extract_rar(
             continue;
         }
 
-        let target = sanitize_extract_path(dest_dir, &raw_name)?;
         tracker.set_current_file(&norm);
-
         if is_dir {
-            fs::create_dir_all(&target)?;
+            session.create_dir(&raw_name)?;
+            cursor = header.skip().map_err(map_rar_error)?;
+            continue;
+        }
+        if is_link(attributes) {
+            session.warn(format!("skipped symbolic link '{norm}'"));
             cursor = header.skip().map_err(map_rar_error)?;
             continue;
         }
 
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+        let known_size = (unpacked_size < UNKNOWN_SIZE).then_some(unpacked_size);
+        tracker.reserve_output(known_size.unwrap_or(0))?;
+        let mut out = session.create(session.claim(&raw_name)?)?;
+        let written;
+        if known_size.is_some_and(|s| s <= IN_MEMORY_MAX) {
+            let (data, next) = header.read().map_err(|e| map_data_error(e, encrypted))?;
+            written = data.len() as u64;
+            cursor = next;
+            if known_size == Some(written) {
+                out.write_all(&data)?;
+                out.commit(modified)?;
+            }
+        } else {
+            // Large files go straight to disk; UnRAR would otherwise need them whole in memory.
+            (cursor, written) = out.commit_with(modified, |tmp| {
+                let next = header
+                    .extract_to(tmp)
+                    .map_err(|e| map_data_error(e, encrypted))?;
+                let meta = fs::symlink_metadata(tmp)?;
+                if !meta.is_file() || known_size.is_some_and(|s| s != meta.len()) {
+                    return Err(RustyRarError::Corrupted(format!("'{norm}' is incomplete")));
+                }
+                Ok((next, meta.len()))
+            })?;
         }
-        if target.exists() && !overwrite {
-            return Err(RustyRarError::AlreadyExists(target.display().to_string()));
+        if known_size.is_some_and(|s| s != written) {
+            session.warn(format!(
+                "skipped '{norm}': it is a link, not a regular file"
+            ));
+            continue;
         }
-
-        let (data, next) = header.read().map_err(map_rar_error)?;
-        let mut out = BufWriter::new(File::create(&target)?);
-        out.write_all(&data)?;
-        out.flush()?;
-
-        tracker.inc_bytes(unpacked_size.max(data.len() as u64));
+        tracker.inc_bytes(written);
         tracker.inc_files(1);
-        cursor = next;
     }
 
     tracker.finish();
@@ -119,6 +148,7 @@ pub fn extract_rar(
         bytes_processed: snap.bytes_done,
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
+        warnings: session.into_warnings(),
     })
 }
 
@@ -143,7 +173,8 @@ pub fn test_rar(
         let entry = header.entry();
         let raw_name = entry.filename.to_string_lossy().into_owned();
         let is_dir = entry.is_directory();
-        if entry.is_encrypted() && password.is_none() {
+        let encrypted = entry.is_encrypted();
+        if encrypted && password.is_none() {
             return Err(RustyRarError::PasswordRequired);
         }
         let _ = normalize_archive_entry_path(&raw_name)?;
@@ -151,9 +182,10 @@ pub fn test_rar(
         if is_dir {
             cursor = header.skip().map_err(map_rar_error)?;
         } else {
-            let (data, next) = header.read().map_err(map_rar_error)?;
-            bytes = bytes.saturating_add(data.len() as u64);
-            tracker.inc_bytes(data.len() as u64);
+            let size = entry_size(header.entry().unpacked_size);
+            let next = header.test().map_err(|e| map_data_error(e, encrypted))?;
+            bytes = bytes.saturating_add(size);
+            tracker.inc_bytes(size);
             tested += 1;
             tracker.inc_files(1);
             cursor = next;
@@ -190,10 +222,16 @@ pub fn preview_rar(
         let total = entry.unpacked_size;
         if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
             if norm == target_norm && !is_dir {
-                if entry.is_encrypted() && password.is_none() {
+                let encrypted = entry.is_encrypted();
+                if encrypted && password.is_none() {
                     return Err(RustyRarError::PasswordRequired);
                 }
-                let (data, _) = header.read().map_err(map_rar_error)?;
+                if total > IN_MEMORY_MAX {
+                    return Err(RustyRarError::InvalidInput(
+                        "the file is too large to preview; extract it instead".to_owned(),
+                    ));
+                }
+                let (data, _) = header.read().map_err(|e| map_data_error(e, encrypted))?;
                 return Ok(build_preview(&norm, &data, total));
             }
         }
@@ -203,12 +241,38 @@ pub fn preview_rar(
     Err(RustyRarError::EntryNotFound(entry_path.to_owned()))
 }
 
+/// UnRAR reports sizes it does not know as a huge marker value.
+const UNKNOWN_SIZE: u64 = 0x7fff_ffff_0000_0000;
+const IN_MEMORY_MAX: u64 = 64 * 1024 * 1024;
+
+fn entry_size(size: u64) -> u64 {
+    if size < UNKNOWN_SIZE { size } else { 0 }
+}
+
+/// Unix symlink mode or Windows reparse point.
+fn is_link(attributes: u32) -> bool {
+    let unix_type = attributes & 0xF000;
+    // In a Unix mode the 0x400 bit means "set group id", so check it for Windows attributes only.
+    unix_type == 0xA000 || (matches!(unix_type, 0 | 0x2000) && attributes & 0x400 != 0)
+}
+
+/// Old RAR versions cannot tell a wrong password from damage; both end in a checksum error.
+fn map_data_error(err: unrar::error::UnrarError, encrypted: bool) -> RustyRarError {
+    match map_rar_error(err) {
+        RustyRarError::Rar(m) if encrypted && m.contains("CRC") => RustyRarError::InvalidPassword,
+        e => e,
+    }
+}
+
 fn map_rar_error(err: unrar::error::UnrarError) -> RustyRarError {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("missing password") || lower.contains("password required") {
+    if lower.contains("missing password")
+        || lower.contains("password required")
+        || lower.contains("password for encrypted archive not specified")
+    {
         RustyRarError::PasswordRequired
-    } else if lower.contains("bad password") || lower.contains("wrong password") || lower.contains("checksum") {
+    } else if lower.contains("bad password") || lower.contains("wrong password") {
         RustyRarError::InvalidPassword
     } else {
         RustyRarError::Rar(msg)

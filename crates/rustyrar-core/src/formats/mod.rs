@@ -22,8 +22,24 @@ pub struct InputItem {
     pub size: u64,
 }
 
+/// Everything a new archive will contain.
+pub struct InputSet {
+    pub items: Vec<InputItem>,
+    pub total_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+impl InputSet {
+    pub fn file_count(&self) -> u64 {
+        self.items.iter().filter(|i| !i.is_dir).count() as u64
+    }
+}
+
 /// Recursively scan input paths with `walkdir` into clean relative archive entries.
-pub fn collect_input_items(inputs: &[PathBuf]) -> Result<(Vec<InputItem>, u64), RustyRarError> {
+/// An existing archive at `output` is left out, so it never packs its own older version.
+pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet, RustyRarError> {
+    let output = fs::canonicalize(output).ok();
+    let mut warnings = Vec::new();
     if inputs.is_empty() {
         return Err(RustyRarError::InvalidInput(
             "at least one input file or folder is required".to_owned(),
@@ -78,11 +94,25 @@ pub fn collect_input_items(inputs: &[PathBuf]) -> Result<(Vec<InputItem>, u64), 
                 continue;
             }
             let is_dir = entry.file_type().is_dir();
+            // Links are followed for files only; a linked folder could lead anywhere or loop.
             let size = if is_dir {
                 0
             } else {
-                entry.metadata().map(|m| m.len()).unwrap_or(0)
+                match fs::metadata(entry.path()) {
+                    Ok(m) if m.is_file() => m.len(),
+                    _ => {
+                        warnings.push(format!("skipped link or special file '{archive_path}'"));
+                        continue;
+                    }
+                }
             };
+            if !is_dir
+                && output
+                    .as_ref()
+                    .is_some_and(|o| fs::canonicalize(entry.path()).is_ok_and(|p| p == *o))
+            {
+                continue;
+            }
             total_bytes = total_bytes.saturating_add(size);
             items.push(InputItem {
                 disk_path: entry.path().to_path_buf(),
@@ -93,7 +123,11 @@ pub fn collect_input_items(inputs: &[PathBuf]) -> Result<(Vec<InputItem>, u64), 
         }
     }
 
-    Ok((items, total_bytes))
+    Ok(InputSet {
+        items,
+        total_bytes,
+        warnings,
+    })
 }
 
 /// Build an `ArchiveEntry` cleanly from normalized metadata.
@@ -195,6 +229,5 @@ pub fn matches_selection(entry_path: &str, selected: &[String]) -> bool {
 }
 
 pub fn format_unix_timestamp(secs: u64) -> Option<String> {
-    chrono::DateTime::from_timestamp(secs as i64, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+    crate::output::unix_time(secs).map(crate::output::format_time)
 }
