@@ -1,11 +1,12 @@
 //! The main window: menus, bars, dialogs, and the small window that shows only progress.
 
 use super::*;
+use disk::DiskAction;
 use theme::{icon, palette, semi};
 
 /// Buttons and menu lines may ask for these.
-#[derive(Clone, Copy)]
-enum Extract {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Extract {
     Here,
     ToFolder,
     Smart,
@@ -18,9 +19,10 @@ impl RustyRarApp {
         Frame::none().fill(p.chrome).inner_margin(Margin::symmetric(x, y))
     }
 
+    /// Extract the open archive, or those that are selected in the folder.
     fn extract(&mut self, how: Extract) {
         let Some(l) = self.listing.clone() else {
-            return;
+            return self.disk_action(DiskAction::Extract(how));
         };
         let target = match how {
             Extract::Here => ExtractTarget::Here,
@@ -34,10 +36,41 @@ impl RustyRarApp {
         self.start_extract(l.archive_path.clone(), target);
     }
 
-    fn test_open_archive(&mut self) {
-        if let Some(l) = self.listing.clone() {
-            self.start(Job::Test(l.archive_path.clone()));
+    /// Extract an archive that is not open.
+    pub fn extract_file(&mut self, archive: PathBuf, how: Extract) {
+        let target = match how {
+            Extract::Here => ExtractTarget::Here,
+            // Its content decides, once it is known.
+            Extract::ToFolder | Extract::Smart => ExtractTarget::ToFolder,
+            Extract::Choose => match dialogs::pick_folder_dialog("Select Extract Folder") {
+                Some(dir) => ExtractTarget::Custom(dir),
+                None => return,
+            },
+        };
+        self.start(Job::Extract {
+            archive,
+            target,
+            selected: Vec::new(),
+            existing: OnExisting::Fail,
+            unlimited: false,
+            smart: matches!(how, Extract::Smart),
+        });
+    }
+
+    fn test(&mut self) {
+        match self.listing.clone() {
+            Some(l) => self.start(Job::Test(l.archive_path.clone())),
+            None => self.disk_action(DiskAction::Test),
         }
+    }
+
+    /// Pack the files that are selected in the folder, if any.
+    fn new_archive(&mut self) {
+        let selected = match &self.listing {
+            Some(_) => Vec::new(),
+            None => self.disk.selected().filter(|i| i.special.is_none()).map(|i| i.path.clone()).collect(),
+        };
+        self.create.open(selected);
     }
 
     pub fn draw_main_ui(&mut self, ctx: &egui::Context) {
@@ -47,9 +80,7 @@ impl RustyRarApp {
         self.draw_toolbar(ctx, busy, has_listing);
         self.draw_status_bar(ctx, busy);
         self.draw_info(ctx);
-        if has_listing {
-            self.draw_address_bar(ctx, busy);
-        }
+        self.draw_address_bar(ctx, busy);
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -68,7 +99,7 @@ impl RustyRarApp {
             if let Some(listing) = self.listing.clone() {
                 self.draw_entries(ui, &listing, busy);
             } else {
-                self.draw_welcome(ui, busy);
+                self.draw_disk(ui, busy);
             }
         });
 
@@ -106,9 +137,13 @@ impl RustyRarApp {
         }
         if self.edit_dialog.is_some() {
             self.draw_edit_dialog(ctx, busy);
+        } else if self.disk.dialog.is_some() {
+            self.draw_disk_dialog(ctx, busy);
+        } else if self.ask_names {
+            self.draw_names(ctx, busy);
         } else if self.show_settings {
             self.draw_settings(ctx, busy);
-        } else if self.show_create {
+        } else if self.create.shown {
             self.draw_create(ctx, busy);
         } else if self.batch.is_some() {
             self.draw_batch(ctx, busy);
@@ -121,7 +156,7 @@ impl RustyRarApp {
 
     fn draw_menu_bar(&mut self, ctx: &egui::Context, busy: bool, has_listing: bool) {
         use theme::{menu, menu_item, menu_separator};
-        let ready = has_listing && !busy;
+        let ready = !busy && (has_listing || !self.disk.selected_archives().is_empty());
         egui::TopBottomPanel::top("menu_bar")
             .frame(Self::bar(ctx, 8.0, 4.0))
             .show_separator_line(false)
@@ -137,13 +172,13 @@ impl RustyRarApp {
                         }
                         if menu_item(ui, icon::PACKAGE, "Create Archive...", "Ctrl+N", !busy).clicked() {
                             ui.close_menu();
-                            self.show_create = true;
+                            self.new_archive();
                         }
                         if menu_item(ui, icon::STACK, "Extract Several Archives...", "", !busy).clicked() {
                             ui.close_menu();
                             self.batch.get_or_insert_with(Default::default);
                         }
-                        if menu_item(ui, icon::X, "Close Archive", "", ready).clicked() {
+                        if menu_item(ui, icon::X, "Close Archive", "", has_listing && !busy).clicked() {
                             ui.close_menu();
                             self.close_archive();
                         }
@@ -168,25 +203,40 @@ impl RustyRarApp {
                         menu_separator(ui);
                         if menu_item(ui, icon::SEAL_CHECK, "Test Archive", "", ready).clicked() {
                             ui.close_menu();
-                            self.test_open_archive();
+                            self.test();
                         }
                     });
-                    ui.add_enabled_ui(has_listing, |ui| {
-                        ui.menu_button("Edit", |ui| {
+                    ui.menu_button("Edit", |ui| {
+                        if has_listing {
                             if let Some(action) = Self::entry_menu(ui, &self.view, !busy) {
                                 self.entry_action(action);
                             }
-                        });
+                        } else if let Some(action) = Self::disk_menu(ui, &self.disk, !busy) {
+                            self.disk_action(action);
+                        }
                     });
                     ui.menu_button("View", |ui| {
                         menu(ui);
                         let flat = *self.view.flat();
                         let glyph = if flat { icon::CHECK } else { icon::ROWS };
-                        if menu_item(ui, glyph, "Files of All Folders", "", true).clicked() {
+                        if menu_item(ui, glyph, "Files of All Folders", "", has_listing).clicked() {
                             ui.close_menu();
                             *self.view.flat() = !flat;
                             Self::save_setting("flat_view", (!flat).into());
                         }
+                        let zip = self.listing.as_ref().is_some_and(|l| l.format == ArchiveFormat::Zip);
+                        if menu_item(ui, icon::TRANSLATE, "Character Set of Names...", "", zip).clicked() {
+                            ui.close_menu();
+                            self.ask_names = true;
+                        }
+                        let glyph = if self.disk.hidden { icon::CHECK } else { icon::EYE };
+                        if menu_item(ui, glyph, "Hidden Files on the Disk", "", true).clicked() {
+                            ui.close_menu();
+                            self.disk.hidden = !self.disk.hidden;
+                            Self::save_setting("hidden_files", self.disk.hidden.into());
+                            self.refresh_disk();
+                        }
+                        menu_separator(ui);
                         let glyph = if self.show_info { icon::CHECK } else { icon::INFO };
                         if menu_item(ui, glyph, "Info Pane", "Alt+Enter", true).clicked() {
                             ui.close_menu();
@@ -240,14 +290,14 @@ impl RustyRarApp {
                 self.receive(dialogs::open_archives_dialog());
             }
             if pressed(egui::Key::N) {
-                self.show_create = true;
+                self.new_archive();
             }
         }
     }
 
     fn draw_toolbar(&mut self, ctx: &egui::Context, busy: bool, has_listing: bool) {
         use theme::tool_button;
-        let ready = has_listing && !busy;
+        let ready = !busy && (has_listing || !self.disk.selected_archives().is_empty());
         egui::TopBottomPanel::top("toolbar")
             .frame(Self::bar(ctx, 8.0, 4.0))
             .show(ctx, |ui| {
@@ -259,7 +309,7 @@ impl RustyRarApp {
                         ui.add_space(4.0);
                     };
                     if tool_button(ui, "Create", icon::PACKAGE, true, !busy) {
-                        self.show_create = true;
+                        self.new_archive();
                     }
                     if tool_button(ui, "Open", icon::FOLDER_OPEN, false, !busy) {
                         self.receive(dialogs::open_archives_dialog());
@@ -271,12 +321,20 @@ impl RustyRarApp {
                     if tool_button(ui, "Smart", icon::LIGHTNING, false, ready) {
                         self.extract(Extract::Smart);
                     }
-                    let file = self.view.selected_count() == 1 && self.view.selected_rows().all(|r| !r.is_dir);
-                    if tool_button(ui, "Edit", icon::PENCIL_SIMPLE, false, ready && file) {
-                        self.entry_action(EntryAction::Open(OpenWith::Editor));
+                    let file = if has_listing {
+                        self.view.selected_count() == 1 && self.view.selected_rows().all(|r| !r.is_dir)
+                    } else {
+                        self.disk.selection.len() == 1 && self.disk.selected().all(|i| !i.is_dir)
+                    };
+                    if tool_button(ui, "Edit", icon::PENCIL_SIMPLE, false, !busy && file) {
+                        if has_listing {
+                            self.entry_action(EntryAction::Open(OpenWith::Editor));
+                        } else {
+                            self.disk_action(DiskAction::Launch(OpenWith::Editor));
+                        }
                     }
                     if tool_button(ui, "Test", icon::SEAL_CHECK, false, ready) {
-                        self.test_open_archive();
+                        self.test();
                     }
                     gap(ui);
                     if tool_button(ui, "Info", icon::INFO, self.show_info, true) {
@@ -294,76 +352,113 @@ impl RustyRarApp {
             });
     }
 
-    /// Where in the archive the list is, and the filter.
+    /// Where the list is, and the filter.
     fn draw_address_bar(&mut self, ctx: &egui::Context, busy: bool) {
-        let Some(listing) = self.listing.clone() else {
-            return;
-        };
+        /// Where a part of the address leads.
+        enum Go {
+            Disk(Option<PathBuf>),
+            /// Out of an archive, to where it is.
+            Out,
+            Outer(usize),
+            Inside(String),
+        }
+        let mut crumbs: Vec<(String, Go)> = Vec::new();
+        let mut hint = String::new();
+        if let Some(listing) = &self.listing {
+            let name = |l: &ArchiveListing| l.archive_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let folder = self.outermost().and_then(Path::parent);
+            if let Some(folder) = folder {
+                let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
+                crumbs.push((name.into_owned(), Go::Out));
+            }
+            for (level, outer) in self.outer.iter().enumerate() {
+                crumbs.push((name(&outer.listing), Go::Outer(level)));
+            }
+            crumbs.push((name(listing), Go::Inside(String::new())));
+            let dir = self.view.dir();
+            let ends = dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]);
+            let mut start = 0;
+            for end in ends.filter(|end| *end > 0) {
+                crumbs.push((dir[start..end].to_owned(), Go::Inside(dir[..end].to_owned())));
+                start = end + 1;
+            }
+            hint = listing.archive_path.display().to_string();
+        } else {
+            crumbs.extend(self.disk_crumbs().into_iter().map(|(name, place)| (name, Go::Disk(place))));
+        }
+        let can_go_up = if self.listing.is_some() { self.can_go_up(busy) } else { self.disk.can_go_up() };
+        let start_typing = !self.window_open()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L));
+        let mut typed = self.typed_path.take();
+        let mut type_now = start_typing && typed.is_none();
+        let mut go = None;
         egui::TopBottomPanel::top("addr_bar")
             .frame(Self::bar(ctx, 10.0, 7.0))
             .show(ctx, |ui| {
                 let p = palette(ui);
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(self.can_go_up(busy), |ui| {
+                    ui.add_enabled_ui(can_go_up, |ui| {
                         if theme::icon_button(ui, icon::ARROW_UP, "Up one folder (Backspace)").clicked() {
-                            self.go_up(busy);
+                            if self.listing.is_some() {
+                                self.go_up(busy);
+                            } else {
+                                self.disk_up();
+                            }
                         }
                     });
                     let filter_width = 230.0;
                     let width = (ui.available_width() - filter_width - 8.0).max(160.0);
-                    let field = Frame::none()
-                        .fill(p.inset)
-                        .rounding(8.0)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .inner_margin(Margin::symmetric(8.0, 1.0));
-                    let (mut go, mut out) = (None, None);
-                    ui.allocate_ui(egui::vec2(width, 32.0), |ui| {
-                        field.show(ui, |ui| {
-                            ui.set_width(width - 18.0);
-                            ScrollArea::horizontal()
-                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                                .stick_to_right(true)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
-                                        theme::show_icon(ui, icon::FILE_ZIP, 17.0, p.accent, true);
-                                        let name = listing.archive_path.file_name().unwrap_or_default().to_string_lossy();
-                                        let dir = self.view.dir().to_owned();
-                                        let crumb = |ui: &mut egui::Ui, text: &str, last: bool| {
-                                            let text = if last { semi(text) } else { RichText::new(text).color(p.muted) };
-                                            ui.add(egui::Button::new(text).frame(false))
-                                        };
-                                        for (level, outer) in self.outer.iter().enumerate() {
-                                            let path = &outer.listing.archive_path;
-                                            let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                            if crumb(ui, &name, false).clicked() && !busy {
-                                                out = Some(level);
-                                            }
-                                            theme::show_icon(ui, icon::CARET_RIGHT, 12.0, p.muted, false);
-                                        }
-                                        let archive = crumb(ui, &name, dir.is_empty());
-                                        if archive.on_hover_text(listing.archive_path.display().to_string()).clicked() {
-                                            go = Some(String::new());
-                                        }
-                                        let mut end = 0;
-                                        for part in dir.split('/').filter(|part| !part.is_empty()) {
-                                            end += part.len();
-                                            theme::show_icon(ui, icon::CARET_RIGHT, 12.0, p.muted, false);
-                                            if crumb(ui, part, end == dir.len()).clicked() {
-                                                go = Some(dir[..end].to_owned());
-                                            }
-                                            end += 1;
-                                        }
+                    if let Some(mut path) = typed.take() {
+                        let edit = ui.add(theme::input(&mut path).desired_width(width - 24.0).hint_text("Path of a folder or an archive"));
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            edit.surrender_focus();
+                        } else if edit.lost_focus() {
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.go_to_typed(&path);
+                            }
+                        } else {
+                            edit.request_focus();
+                            typed = Some(path);
+                        }
+                    } else {
+                        let field = Frame::none()
+                            .fill(p.inset)
+                            .rounding(8.0)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .inner_margin(Margin::symmetric(8.0, 1.0));
+                        ui.allocate_ui(egui::vec2(width, 32.0), |ui| {
+                            field.show(ui, |ui| {
+                                ui.set_width(width - 18.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    type_now |= theme::icon_button(ui, icon::CURSOR_TEXT, "Type a path (Ctrl+L)").clicked();
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ScrollArea::horizontal()
+                                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                            .stick_to_right(true)
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+                                                let glyph = if self.listing.is_some() { icon::FILE_ZIP } else { icon::FOLDER };
+                                                theme::show_icon(ui, glyph, 17.0, p.accent, true);
+                                                let last = crumbs.len() - 1;
+                                                for (i, (name, to)) in crumbs.into_iter().enumerate() {
+                                                    if i > 0 {
+                                                        theme::show_icon(ui, icon::CARET_RIGHT, 12.0, p.muted, false);
+                                                    }
+                                                    let text = if i == last { semi(name) } else { RichText::new(name).color(p.muted) };
+                                                    let mut link = ui.add(egui::Button::new(text).frame(false));
+                                                    if matches!(&to, Go::Inside(dir) if dir.is_empty()) {
+                                                        link = link.on_hover_text(&hint);
+                                                    }
+                                                    if link.clicked() {
+                                                        go = Some(to);
+                                                    }
+                                                }
+                                            });
                                     });
                                 });
+                            });
                         });
-                    });
-                    if let Some(dir) = go {
-                        self.view.go_to(dir);
-                    }
-                    if let Some(level) = out {
-                        self.step_out(level);
                     }
                     let edit = ui.add(
                         theme::input(&mut self.filter)
@@ -375,6 +470,21 @@ impl RustyRarApp {
                     }
                 });
             });
+        if type_now {
+            let place = match &self.listing {
+                Some(_) => self.outermost(),
+                None => self.disk.place(),
+            };
+            typed = Some(place.map(|p| p.display().to_string()).unwrap_or_default());
+        }
+        self.typed_path = typed;
+        match go {
+            Some(Go::Inside(dir)) => self.view.go_to(dir),
+            Some(Go::Disk(place)) => self.browse(place, Vec::new()),
+            Some(Go::Out) if !busy => self.close_archive(),
+            Some(Go::Outer(level)) if !busy => self.step_out(level),
+            _ => {}
+        }
     }
 
     fn draw_status_bar(&mut self, ctx: &egui::Context, busy: bool) {
@@ -434,45 +544,11 @@ impl RustyRarApp {
                             );
                             ui.add(egui::Label::new(theme::muted(ui, all)).truncate());
                         } else {
-                            ui.label(theme::muted(ui, format!("RustyRAR {APP_VERSION}")));
+                            ui.label(theme::muted(ui, self.disk.status()));
                         }
                     });
                 });
             });
-    }
-
-    fn draw_welcome(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let p = palette(ui);
-        let over = ui.input(|i| !i.raw.hovered_files.is_empty());
-        let space = ui.available_rect_before_wrap();
-        let size = egui::vec2(space.width().min(520.0), space.height().min(330.0));
-        let rect = egui::Rect::from_center_size(space.center(), size);
-        let (fill, line) = if over { (p.accent_soft, p.accent) } else { (p.chrome, p.border) };
-        ui.painter().rect(rect, 18.0, fill, Stroke::new(1.0_f32, line));
-        let inside = egui::UiBuilder::new()
-            .max_rect(rect.shrink(24.0))
-            .layout(Layout::top_down(Align::Center));
-        ui.allocate_new_ui(inside, |ui| {
-            ui.add_space((rect.height() - 290.0).max(0.0) / 2.0 + 8.0);
-            if let Some(tex) = &self.logo_tex {
-                ui.image((tex.id(), Vec2::splat(76.0)));
-            }
-            ui.add_space(6.0);
-            ui.heading("Drop files or an archive here");
-            ui.label(theme::muted(ui, "Archives open; other files are packed into a new one."));
-            ui.add_space(14.0);
-            let width = 234.0;
-            ui.allocate_ui_with_layout(egui::vec2(width, 34.0), Layout::left_to_right(Align::Center), |ui| {
-                if theme::primary(ui, "Open Archive", !busy) {
-                    self.receive(dialogs::open_archives_dialog());
-                }
-                if theme::secondary(ui, "Create Archive") {
-                    self.show_create = true;
-                }
-            });
-            ui.add_space(12.0);
-            ui.label(theme::muted(ui, "ZIP  ·  7Z  ·  RAR  ·  TAR  ·  GZ  ·  XZ  ·  BZ2  ·  ZST"));
-        });
     }
 
     /// Show the pending question and repeat the last job when the user agrees.
@@ -483,6 +559,7 @@ impl RustyRarApp {
         let p = palette(ui);
         let mut accept = false;
         let mut existing = OnExisting::Replace;
+        let mut adding = AddMode::Replace;
         let extracting = matches!(self.last_job, Some(Job::Extract { .. }));
         let label = match &mut prompt {
             Prompt::Password { input, wrong } => {
@@ -510,7 +587,8 @@ impl RustyRarApp {
                     ui.label(theme::muted(ui, "Keep Both adds a number to the names of the new files."));
                     "Replace"
                 } else {
-                    "Replace Existing Files"
+                    ui.label(theme::muted(ui, "Only Changed leaves files alone that are the same on the disk."));
+                    "Replace All"
                 }
             }
             Prompt::SizeLimit(limit) => {
@@ -535,6 +613,10 @@ impl RustyRarApp {
                     }
                 }
             }
+            if !extracting && matches!(prompt, Prompt::Overwrite(_)) && theme::secondary(ui, "Only Changed") {
+                adding = AddMode::Update;
+                accept = true;
+            }
             dismiss = theme::secondary(ui, "Cancel");
         });
         if dismiss {
@@ -558,9 +640,7 @@ impl RustyRarApp {
         match (&prompt, &mut job) {
             (Prompt::Password { input, .. }, _) => self.archive_password = Some(input.clone()),
             (Prompt::Overwrite(_), Job::Extract { existing: answer, .. }) => *answer = existing,
-            (Prompt::Overwrite(_), Job::Edit { edit: ArchiveEdit::Add { overwrite, .. }, .. }) => {
-                *overwrite = true;
-            }
+            (Prompt::Overwrite(_), Job::Edit { edit: ArchiveEdit::Add { mode, .. }, .. }) => *mode = adding,
             // The first run checked for conflicts, so whatever exists now is its own output.
             // Any other answer still holds and keeps the user's files.
             (Prompt::SizeLimit(_), Job::Extract { existing, unlimited, .. }) => {
@@ -580,214 +660,6 @@ impl RustyRarApp {
             for w in &self.warnings {
                 theme::note(ui, icon::WARNING, color, w);
             }
-        });
-    }
-
-    fn draw_create(&mut self, ctx: &egui::Context, busy: bool) {
-        let (mut go, mut cancel) = (false, false);
-        let rar = self.create_format == ArchiveFormat::Rar;
-        let rar_exe = self.rar_exe_path.trim();
-        let rar_ready = !rar_exe.is_empty() && Path::new(rar_exe).is_file();
-        // One stream holds one file; a TAR in it holds anything.
-        let one_file = matches!(&self.create_inputs[..], [one] if one.is_file());
-        if !one_file {
-            self.create_format = match self.create_format {
-                ArchiveFormat::Gz => ArchiveFormat::TarGz,
-                ArchiveFormat::Xz => ArchiveFormat::TarXz,
-                ArchiveFormat::Bz2 => ArchiveFormat::TarBz2,
-                ArchiveFormat::Zst => ArchiveFormat::TarZst,
-                other => other,
-            };
-        }
-        let can_split = matches!(self.create_format, ArchiveFormat::Zip | ArchiveFormat::SevenZ);
-        let closed = theme::dialog(ctx, "Create Archive", icon::PACKAGE, 580.0, true, |ui| {
-            let p = palette(ui);
-            ScrollArea::vertical().max_height(theme::room(ui)).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
-                theme::card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let title = match self.create_inputs.len() {
-                            0 => "Files to pack".to_owned(),
-                            1 => "1 item to pack".to_owned(),
-                            n => format!("{n} items to pack"),
-                        };
-                        ui.label(semi(title));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(format!("{}  Folder", icon::FOLDER_PLUS)).clicked() {
-                                self.create_inputs.extend(dialogs::pick_folder_dialog("Select Folder to Compress"));
-                            }
-                            if ui.button(format!("{}  Files", icon::FILE_PLUS)).clicked() {
-                                self.create_inputs.extend(dialogs::pick_files_dialog());
-                            }
-                        });
-                    });
-                    if self.create_inputs.is_empty() {
-                        ui.label(theme::muted(ui, "Add files and folders, or drop them on the window."));
-                        return;
-                    }
-                    let mut remove = None;
-                    ScrollArea::vertical().id_salt("inputs").max_height(130.0).show_rows(
-                        ui,
-                        28.0,
-                        self.create_inputs.len(),
-                        |ui, range| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for i in range {
-                                let path = &self.create_inputs[i];
-                                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-                                ui.horizontal(|ui| {
-                                    let (glyph, color) = theme::file_icon(&name, path.is_dir(), ui.visuals().dark_mode);
-                                    theme::show_icon(ui, glyph, 17.0, color, true);
-                                    let width = ui.available_width() - 44.0;
-                                    ui.allocate_ui_with_layout(egui::vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| {
-                                        ui.set_width(width);
-                                        ui.add(egui::Label::new(&*name).truncate())
-                                            .on_hover_text(path.display().to_string());
-                                    });
-                                    if theme::icon_button(ui, icon::X, "Remove from the list").clicked() {
-                                        remove = Some(i);
-                                    }
-                                });
-                            }
-                        },
-                    );
-                    if let Some(i) = remove {
-                        self.create_inputs.remove(i);
-                    }
-                });
-
-                theme::card(ui, |ui| {
-                    theme::row(ui, "Format", "", |ui| {
-                        egui::ComboBox::from_id_salt("format")
-                            .selected_text(self.create_format.label())
-                            .show_ui(ui, |ui| {
-                                for format in [
-                                    ArchiveFormat::Zip,
-                                    ArchiveFormat::SevenZ,
-                                    ArchiveFormat::Rar,
-                                    ArchiveFormat::TarGz,
-                                    ArchiveFormat::TarXz,
-                                    ArchiveFormat::TarZst,
-                                    ArchiveFormat::TarBz2,
-                                    ArchiveFormat::Tar,
-                                    ArchiveFormat::Gz,
-                                    ArchiveFormat::Xz,
-                                    ArchiveFormat::Zst,
-                                    ArchiveFormat::Bz2,
-                                ] {
-                                    if one_file || !format.is_single() {
-                                        ui.selectable_value(&mut self.create_format, format, format.label());
-                                    }
-                                }
-                            });
-                    });
-                    if rar && !rar_ready {
-                        theme::note(ui, icon::WARNING, p.warn, "Creating RAR needs the Rar.exe of WinRAR.");
-                        if ui.button("Set It Up...").clicked() {
-                            self.show_settings = true;
-                        }
-                    }
-                    theme::row(ui, "Compression", "", |ui| {
-                        theme::segmented(
-                            ui,
-                            &mut self.create_level,
-                            &[
-                                (CompressionLevel::Store, "None"),
-                                (CompressionLevel::Fast, "Fast"),
-                                (CompressionLevel::Normal, "Normal"),
-                                (CompressionLevel::Maximum, "Best"),
-                            ],
-                        );
-                    });
-                    if self.create_format.supports_encryption() || rar {
-                        let hint = if self.create_format == ArchiveFormat::SevenZ {
-                            "Hides the file names too"
-                        } else {
-                            "Leave it empty for none"
-                        };
-                        theme::row(ui, "Password", hint, |ui| {
-                            ui.add(theme::input(&mut self.create_password).password(true).desired_width(170.0));
-                        });
-                    }
-                    if can_split {
-                        theme::row(ui, "Split into parts", "For e-mail or an old USB drive", |ui| {
-                            let custom = PART_SIZES.len();
-                            let label = |i: usize| PART_SIZES.get(i).map_or("Other size", |p| p.0);
-                            if self.create_part == custom {
-                                ui.label("MB");
-                                ui.add(egui::DragValue::new(&mut self.create_part_mb).range(1..=1_000_000));
-                            }
-                            egui::ComboBox::from_id_salt("part_size")
-                                .selected_text(label(self.create_part))
-                                .show_ui(ui, |ui| {
-                                    for i in 0..=custom {
-                                        ui.selectable_value(&mut self.create_part, i, label(i));
-                                    }
-                                });
-                        });
-                    }
-                });
-
-                theme::card(ui, |ui| {
-                    if theme::switch_row(
-                        ui,
-                        "Check the archive when it is done",
-                        "Reads it back and compares it with the files",
-                        &mut self.create_verify,
-                    ) {
-                        Self::save_setting("verify_new_archives", self.create_verify.into());
-                    }
-                    #[cfg(windows)]
-                    ui.add_enabled_ui(self.create_verify, |ui| {
-                        theme::switch_row(
-                            ui,
-                            "Then move the originals to the Recycle Bin",
-                            "Only those that are safely in the archive",
-                            &mut self.remove_originals,
-                        );
-                    });
-                });
-            });
-            theme::footer(ui, |ui| {
-                let ready = !self.create_inputs.is_empty() && !busy && (!rar || rar_ready);
-                go = theme::primary(ui, "Create...", ready);
-                cancel = theme::secondary(ui, "Cancel");
-            });
-        });
-        if closed || cancel {
-            self.show_create = false;
-        }
-        if !go {
-            return;
-        }
-        let ext = self.create_format.extension();
-        let (folder, stem) = archive_place(&self.create_inputs);
-        let default_name = match &self.create_inputs[..] {
-            // Unpacking takes the last extension away and leaves the original name.
-            [one] if self.create_format.is_single() => {
-                format!("{}.{ext}", one.file_name().unwrap_or_default().to_string_lossy())
-            }
-            _ => format!("{stem}.{ext}"),
-        };
-        let Some(output) = dialogs::save_archive_dialog(folder.as_deref(), &default_name, ext) else {
-            return;
-        };
-        self.start(Job::Create {
-            inputs: self.create_inputs.clone(),
-            output,
-            format: self.create_format,
-            level: self.create_level,
-            password: Some(self.create_password.clone()).filter(|p| !p.is_empty()),
-            // The save dialog has already asked.
-            overwrite: true,
-            part_size: Some(match PART_SIZES.get(self.create_part) {
-                Some((_, mb)) => *mb,
-                None => self.create_part_mb,
-            })
-            .filter(|mb| *mb > 0 && can_split)
-            .map(|mb| mb * 1024 * 1024),
-            verify: self.create_verify,
-            remove_originals: self.remove_originals && self.create_verify,
         });
     }
 

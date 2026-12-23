@@ -1,10 +1,12 @@
 //! Dragging files out of an archive and moving files to the Recycle Bin, with the Windows shell.
 
 use rustyrar_core::{
-    CancelToken, ExtractOptions, ExtractTarget, OnExisting, ProgressTracker, RustyRarError, extract_archive,
+    CancelToken, ExtractOptions, ExtractTarget, NameEncoding, OnExisting, ProgressTracker, RustyRarError, extract_archive,
     sanitize_extract_path,
 };
 use crate::TEMP_PREFIX;
+use crate::disk::Item;
+use crate::theme::icon;
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
@@ -19,22 +21,29 @@ use windows::Win32::Foundation::{
     E_NOTIMPL, LPARAM, OLE_E_ADVISENOTSUPPORTED, POINT, S_OK, WPARAM,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
     IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, MOVE_FILE_FLAGS,
+    MoveFileExW,
+};
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
     IDropSource_Impl,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::{
-    AssocIsDangerous, CLSID_ProgressDialog, DROPFILES, OAIF_EXEC, OPENASINFO, SEE_MASK_NOASYNC,
+    AssocIsDangerous, CLSID_ProgressDialog, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    ILFree, KF_FLAG_DEFAULT, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName, DROPFILES, OAIF_EXEC, OPENASINFO, SEE_MASK_NOASYNC,
     SHELLEXECUTEINFOW, SHOpenWithDialog, ShellExecuteExW, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
     IFileOperationProgressSink, IFileOperationProgressSink_Impl, IProgressDialog, IShellItem,
     PROGDLG_AUTOTIME, SHCreateItemFromParsingName, SHCreateStdEnumFmtEtc,
@@ -44,7 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
     SW_SHOWNORMAL, WM_LBUTTONUP, WindowFromPoint,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR, Ref, Result as WinResult, implement, w};
+use windows::core::{BOOL, GUID, HRESULT, HSTRING, PCWSTR, Ref, Result as WinResult, implement, w};
 
 
 /// Windows asks the user to confirm default apps in its own settings.
@@ -96,6 +105,109 @@ pub fn open_with(file: &Path) -> Result<(), String> {
     };
     // SAFETY: the string outlives the call.
     with_com(|| unsafe { SHOpenWithDialog(None, &info) })
+}
+
+/// Open the folder of a file in Explorer, with the file selected.
+pub fn show_in_explorer(path: &Path) -> Result<(), String> {
+    let name = HSTRING::from(path);
+    // SAFETY: the list of identifiers is freed after its only use.
+    with_com(|| unsafe {
+        let mut list = std::ptr::null_mut();
+        SHParseDisplayName(&name, None, &mut list, 0, None)?;
+        let result = SHOpenFolderAndSelectItems(list, None, 0);
+        ILFree(Some(list));
+        result
+    })
+}
+
+/// Rename a file or folder. An existing one is never replaced.
+pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
+    // SAFETY: both strings outlive the call.
+    unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVE_FILE_FLAGS(0)) }.map_err(|e| e.message())
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    // SAFETY: the string is freed after it was copied.
+    unsafe {
+        let text = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = text.to_string();
+        CoTaskMemFree(Some(text.as_ptr().cast()));
+        path.ok().map(PathBuf::from)
+    }
+}
+
+pub fn downloads() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Downloads)
+}
+
+/// The folders of the user and the drives.
+pub fn places() -> Vec<Item> {
+    let folder = |(id, name, glyph): (&GUID, &str, &'static str)| {
+        let path = known_folder(id)?;
+        Some(Item { path, name: name.to_owned(), is_dir: true, special: Some((glyph, "Folder".to_owned())), ..Default::default() })
+    };
+    let mut places: Vec<Item> = [
+        (&FOLDERID_Desktop, "Desktop", icon::DESKTOP),
+        (&FOLDERID_Documents, "Documents", icon::FILE_TEXT),
+        (&FOLDERID_Downloads, "Downloads", icon::DOWNLOAD_SIMPLE),
+    ]
+    .into_iter()
+    .filter_map(folder)
+    .collect();
+    // SAFETY: no arguments.
+    let mask = unsafe { GetLogicalDrives() };
+    let roots: Vec<String> = ('A'..='Z').enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| format!(r"{l}:\")).collect();
+    // A network drive that is away answers after a long time, so nobody waits for all of them.
+    let (send, answers) = std::sync::mpsc::channel();
+    for root in roots.clone() {
+        let send = send.clone();
+        thread::spawn(move || send.send((describe_drive(&root), root)));
+    }
+    drop(send);
+    let until = Instant::now() + Duration::from_millis(1500);
+    let mut known = std::collections::HashMap::new();
+    while let Ok((drive, root)) = answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        known.insert(root, drive);
+    }
+    places.extend(roots.into_iter().map(|root| {
+        known.remove(&root).unwrap_or_else(|| Item {
+            name: root[..2].to_owned(),
+            path: PathBuf::from(&root),
+            is_dir: true,
+            special: Some((icon::HARD_DRIVES, "Not connected".to_owned())),
+            ..Default::default()
+        })
+    }));
+    places
+}
+
+fn describe_drive(root: &str) -> Item {
+    let name = HSTRING::from(root);
+    let mut label = [0u16; 64];
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: the buffers are live locals. An empty card reader fails instead of asking for a card.
+    let kind = unsafe {
+        let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS, None);
+        let _ = GetVolumeInformationW(&name, Some(&mut label), None, None, None, None);
+        let _ = GetDiskFreeSpaceExW(&name, Some(&mut free), Some(&mut total), None);
+        GetDriveTypeW(&name)
+    };
+    let (glyph, kind) = match kind {
+        DRIVE_REMOVABLE => (icon::USB, "Removable drive"),
+        DRIVE_REMOTE => (icon::HARD_DRIVES, "Network drive"),
+        DRIVE_CDROM => (icon::DISC, "CD or DVD"),
+        _ => (icon::HARD_DRIVE, "Drive"),
+    };
+    let label = String::from_utf16_lossy(&label[..label.iter().position(|c| *c == 0).unwrap_or(0)]);
+    let kind = if total > 0 { format!("{} free", crate::fmt_bytes(free)) } else { kind.to_owned() };
+    Item {
+        path: PathBuf::from(root),
+        name: if label.is_empty() { root[..2].to_owned() } else { format!("{label} ({})", &root[..2]) },
+        is_dir: true,
+        size: total,
+        special: Some((glyph, kind)),
+        ..Default::default()
+    }
 }
 
 /// Programs, scripts, and other files that can do anything once they are opened.
@@ -157,15 +269,28 @@ fn outermost(selected: &[String]) -> Vec<&str> {
 pub fn drag_out(
     archive: &Path,
     password: Option<String>,
+    names: NameEncoding,
     selected: &[String],
 ) -> Result<Option<TempDir>, RustyRarError> {
     let prefix = format!("{TEMP_PREFIX}{}-", std::process::id());
     let temp = tempfile::Builder::new().prefix(&prefix).tempdir()?;
-    let (data, source) = drag_objects(archive, password, selected, temp.path())?;
+    let (data, source) = drag_objects(archive, password, names, selected, temp.path())?;
+    let dropped = drag(&data, source)?;
+    Ok(dropped.then_some(temp))
+}
+
+/// Let the user drop files of the disk into another program, which only gets to copy them.
+pub fn drag_files(paths: Vec<PathBuf>) -> Result<(), RustyRarError> {
+    let source = SourceHandle::new(None);
+    drag(&FileList(paths).into(), source).map(drop)
+}
+
+/// Returns whether something was dropped.
+fn drag(data: &IDataObject, source: SourceHandle) -> Result<bool, RustyRarError> {
     let mut effect = DROPEFFECT_NONE;
     let source_com: IDropSource = source.clone().into_interface();
     // SAFETY: runs on the window thread, where winit has initialized OLE.
-    let result = unsafe { DoDragDrop(&data, &source_com, DROPEFFECT_COPY, &mut effect) };
+    let result = unsafe { DoDragDrop(data, &source_com, DROPEFFECT_COPY, &mut effect) };
     // The drag has swallowed the release of the button that the window waits for.
     unsafe {
         let window = GetActiveWindow();
@@ -179,7 +304,7 @@ pub fn drag_out(
     if result.is_err() {
         return Err(RustyRarError::Other(format!("drag and drop failed: {}", result.message())));
     }
-    Ok((result == DRAGDROP_S_DROP).then_some(temp))
+    Ok(result == DRAGDROP_S_DROP)
 }
 
 /// The drop source, shared with the code that reads its result.
@@ -187,12 +312,21 @@ pub fn drag_out(
 struct SourceHandle(std::rc::Rc<SourceState>);
 
 struct SourceState {
-    options: ExtractOptions,
+    /// What to unpack when the button is released.
+    options: Option<ExtractOptions>,
     effect: Cell<DROPEFFECT>,
     failed: RefCell<Option<RustyRarError>>,
 }
 
 impl SourceHandle {
+    fn new(options: Option<ExtractOptions>) -> Self {
+        Self(std::rc::Rc::new(SourceState {
+            options,
+            effect: Cell::new(DROPEFFECT_NONE),
+            failed: RefCell::new(None),
+        }))
+    }
+
     fn into_interface(self) -> IDropSource {
         DropSource(self.0).into()
     }
@@ -201,6 +335,7 @@ impl SourceHandle {
 fn drag_objects(
     archive: &Path,
     password: Option<String>,
+    names: NameEncoding,
     selected: &[String],
     temp: &Path,
 ) -> Result<(IDataObject, SourceHandle), RustyRarError> {
@@ -215,13 +350,9 @@ fn drag_objects(
         selected_entries: selected.to_vec(),
         existing: OnExisting::Fail,
         max_output_bytes: None,
+        names,
     };
-    let source = SourceHandle(std::rc::Rc::new(SourceState {
-        options,
-        effect: Cell::new(DROPEFFECT_NONE),
-        failed: RefCell::new(None),
-    }));
-    Ok((FileList(paths).into(), source))
+    Ok((FileList(paths).into(), SourceHandle::new(Some(options))))
 }
 
 #[implement(IDropSource)]
@@ -238,7 +369,10 @@ impl IDropSource_Impl for DropSource_Impl {
         if self.0.effect.get() == DROPEFFECT_NONE || cursor_over_own_window() {
             return DRAGDROP_S_CANCEL;
         }
-        match extract_with_progress(&self.0.options) {
+        let Some(options) = &self.0.options else {
+            return DRAGDROP_S_DROP;
+        };
+        match extract_with_progress(options) {
             Ok(()) => DRAGDROP_S_DROP,
             Err(RustyRarError::Cancelled) => DRAGDROP_S_CANCEL,
             Err(e) => {
@@ -593,6 +727,8 @@ mod tests {
             threads: 1,
             overwrite: false,
             part_size: None,
+            dictionary: None,
+            solid: false,
         };
         create_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new()).unwrap();
         archive
@@ -607,7 +743,7 @@ mod tests {
         fs::create_dir(&out).unwrap();
         let staging = TempDir::new().unwrap();
         let selected = ["d/a.txt", "d/sub", "d/sub/ž.txt"].map(str::to_owned);
-        let (data, handle) = drag_objects(&archive, None, &selected, staging.path()).unwrap();
+        let (data, handle) = drag_objects(&archive, None, NameEncoding::Auto, &selected, staging.path()).unwrap();
         let source: IDropSource = handle.clone().into_interface();
         unsafe {
             OleInitialize(None).unwrap();
@@ -655,7 +791,7 @@ mod tests {
         let staging = TempDir::new().unwrap();
         let selected = ["d/a.txt".to_owned()];
         let wrong = Some("wrong".to_owned());
-        let (_, handle) = drag_objects(&archive, wrong, &selected, staging.path()).unwrap();
+        let (_, handle) = drag_objects(&archive, wrong, NameEncoding::Auto, &selected, staging.path()).unwrap();
         let source: IDropSource = handle.clone().into_interface();
         unsafe {
             let _ = source.GiveFeedback(DROPEFFECT_COPY);

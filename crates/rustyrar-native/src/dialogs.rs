@@ -9,7 +9,7 @@ pub fn open_archives_dialog() -> Vec<PathBuf> {
         .set_title("Open Archive — RustyRAR")
         .add_filter(
             "Archives",
-            &["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "tzst", "xz", "txz", "bz2", "tbz2", "001"],
+            &["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "tzst", "xz", "txz", "bz2", "tbz2", "iso", "cab", "msi", "wim", "001"],
         )
         .add_filter("All files", &["*"])
         .pick_files()

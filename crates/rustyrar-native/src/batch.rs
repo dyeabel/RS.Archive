@@ -138,6 +138,7 @@ fn extract_one(
         // The folder is ours; only an earlier try can have left something in it.
         existing: OnExisting::Replace,
         max_output_bytes: None,
+        names: Default::default(),
     };
     let result = extract_archive(&opts, 0, tracker, cancel);
     // Files from before the failure stay.
@@ -266,6 +267,8 @@ mod tests {
                 threads: 1,
                 overwrite: false,
                 part_size: None,
+                dictionary: None,
+                solid: false,
             };
             create_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new()).unwrap();
             opts.output_path

@@ -3,13 +3,17 @@
 mod batch;
 #[cfg(windows)]
 mod context_menu;
+mod create;
 mod dialogs;
+mod disk;
 mod entries;
 mod hash;
 mod nested;
 mod opened;
+mod names;
 #[cfg(windows)]
 mod shell;
+mod table;
 mod theme;
 #[cfg(windows)]
 mod update_install;
@@ -24,9 +28,9 @@ use eframe::egui::{
     ScrollArea, Stroke, Vec2,
 };
 use rustyrar_core::{
-    create_archive, detect_by_extension, detect_format, edit_archive, extract_archive, list_archive,
-    test_archive, ArchiveEdit, ArchiveEntry, ArchiveFormat, ArchiveListing, CancelToken,
-    CompressionLevel, CreateOptions, EditOptions, ExtractOptions, ExtractTarget, InputState,
+    create_archive, detect_by_extension, detect_format, edit_archive, extract_archive, list_archive_with,
+    test_archive, AddMode, ArchiveEdit, ArchiveEntry, ArchiveFormat, ArchiveListing, CancelToken,
+    CompressionLevel, CreateOptions, EditOptions, ExtractOptions, ExtractTarget, InputState, NameEncoding,
     OnExisting, OperationSummary, ProgressTracker, RustyRarError, Sources, TestSummary, unique_path,
 };
 use entries::EntryAction;
@@ -56,8 +60,11 @@ fn fmt_bytes(b: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
     let bf = b as f64;
-    if bf >= GB {
+    if bf >= TB {
+        format!("{:.2} TB", bf / TB)
+    } else if bf >= GB {
         format!("{:.2} GB", bf / GB)
     } else if bf >= MB {
         format!("{:.1} MB", bf / MB)
@@ -118,6 +125,7 @@ fn command(name: &str, paths: Vec<PathBuf>) -> Option<LaunchMode> {
             selected: Vec::new(),
             existing: OnExisting::Fail,
             unlimited: false,
+            smart: false,
         };
         // Parts of one split archive are a single archive.
         let mut archives: Vec<PathBuf> = paths.iter().map(|p| rustyrar_core::first_volume(p)).collect();
@@ -189,6 +197,8 @@ enum Job {
         selected: Vec<String>,
         existing: OnExisting,
         unlimited: bool,
+        /// Into a new folder only when the archive has none of its own.
+        smart: bool,
     },
     Edit {
         archive: PathBuf,
@@ -202,11 +212,9 @@ enum Job {
     Create {
         inputs: Vec<PathBuf>,
         output: PathBuf,
-        format: ArchiveFormat,
-        level: CompressionLevel,
+        settings: create::Settings,
         password: Option<String>,
         overwrite: bool,
-        part_size: Option<u64>,
         /// Read the finished archive back and compare it with the files.
         verify: bool,
         /// Then move the files to the Recycle Bin.
@@ -220,6 +228,8 @@ enum Job {
         with: Option<OpenWith>,
     },
     Hash(Vec<PathBuf>),
+    /// Move files of the disk to the Recycle Bin.
+    Recycle(Vec<PathBuf>),
 }
 
 enum JobOutput {
@@ -232,11 +242,14 @@ enum JobOutput {
     BatchDone,
     Unpacked(opened::Unpacked),
     Hashed(Vec<hash::HashRow>),
+    /// How many are gone, and what happened to the others.
+    Recycled(usize, Vec<String>),
 }
 
 /// What a running job needs besides its own settings.
 struct JobEnv {
     password: Option<String>,
+    names: NameEncoding,
     rar_exe: PathBuf,
     cancel: CancelToken,
     shared: Arc<Mutex<SharedState>>,
@@ -248,6 +261,7 @@ impl JobEnv {
     fn for_test() -> Self {
         Self {
             password: None,
+            names: NameEncoding::Auto,
             rar_exe: PathBuf::new(),
             cancel: CancelToken::new(),
             shared: Arc::default(),
@@ -271,11 +285,9 @@ impl Job {
         Job::Create {
             inputs,
             output,
-            format,
-            level: CompressionLevel::Normal,
+            settings: create::Settings { format, ..Default::default() },
             password: None,
             overwrite: false,
-            part_size: None,
             verify: RustyRarApp::load_setting("verify_new_archives").and_then(|v| v.as_bool()) != Some(false),
             remove_originals: false,
         }
@@ -289,7 +301,7 @@ impl Job {
             | Job::Extract { archive: p, .. }
             | Job::Edit { archive: p, .. }
             | Job::OpenEntry { archive: p, .. } => Some(p),
-            Job::Create { .. } | Job::Batch { .. } | Job::Hash(_) => None,
+            Job::Create { .. } | Job::Batch { .. } | Job::Hash(_) | Job::Recycle(_) => None,
         }
     }
 
@@ -303,6 +315,7 @@ impl Job {
             Job::Edit { archive, .. } => format!("Changing {}...", name(archive)),
             Job::OpenEntry { entry, .. } => format!("Opening {entry}..."),
             Job::Hash(_) => "Calculating checksums...".to_owned(),
+            Job::Recycle(_) => "Moving to the Recycle Bin...".to_owned(),
             Job::Batch { tasks, .. } => format!("Extracting {} archives...", tasks.len()),
         }
     }
@@ -313,7 +326,7 @@ impl Job {
         let archive_password = env.password.clone();
         match self {
             Job::Open(path) => {
-                list_archive(&path, archive_password.as_deref()).map(JobOutput::Opened)
+                list_archive_with(&path, archive_password.as_deref(), env.names).map(JobOutput::Opened)
             }
             Job::Test(path) => test_archive(&path, archive_password.as_deref(), tracker, cancel)
                 .map(JobOutput::Tested),
@@ -321,13 +334,24 @@ impl Job {
                 opened::unpack(&archive, &entry, env).map(JobOutput::Unpacked)
             }
             Job::Hash(paths) => hash::run(&paths, env).map(JobOutput::Hashed),
+            Job::Recycle(paths) => {
+                let kept = recycle(&paths);
+                Ok(JobOutput::Recycled(paths.len() - kept.len(), kept))
+            }
             Job::Extract {
                 archive,
                 target,
                 selected,
                 existing,
                 unlimited,
+                smart,
             } => {
+                let target = if smart {
+                    let listing = list_archive_with(&archive, archive_password.as_deref(), env.names)?;
+                    RustyRarApp::smart_extract_target(&listing)
+                } else {
+                    target
+                };
                 let opts = ExtractOptions {
                     archive_path: archive,
                     target,
@@ -335,6 +359,7 @@ impl Job {
                     selected_entries: selected,
                     existing,
                     max_output_bytes: unlimited.then_some(u64::MAX),
+                    names: env.names,
                 };
                 extract_archive(&opts, 0, tracker, cancel).map(JobOutput::Extracted)
             }
@@ -343,9 +368,10 @@ impl Job {
                     archive_path: archive,
                     password: archive_password,
                     edit,
+                    names: env.names,
                 };
                 let sum = edit_archive(&opts, tracker, cancel)?;
-                let listing = list_archive(&opts.archive_path, opts.password.as_deref())?;
+                let listing = list_archive_with(&opts.archive_path, opts.password.as_deref(), env.names)?;
                 Ok(JobOutput::Edited(sum, listing))
             }
             Job::Batch {
@@ -359,29 +385,29 @@ impl Job {
             Job::Create {
                 inputs,
                 output,
-                format,
-                level,
+                settings,
                 password,
                 overwrite,
-                part_size,
                 verify,
                 remove_originals,
             } => {
                 let sources = verify
                     .then(|| Sources::scan(&inputs, &output))
                     .transpose()?;
-                let mut sum = if format == ArchiveFormat::Rar {
-                    create_rar_external(&env.rar_exe, &inputs, &output, level, password.as_deref(), cancel)?
+                let mut sum = if settings.format == ArchiveFormat::Rar {
+                    create_rar_external(&env.rar_exe, &inputs, &output, settings.level, password.as_deref(), cancel)?
                 } else {
                     let opts = CreateOptions {
                         inputs,
                         output_path: output,
-                        format,
-                        level,
+                        format: settings.format,
+                        level: settings.level,
                         password: password.clone(),
-                        threads: 0,
+                        threads: settings.threads,
                         overwrite,
-                        part_size,
+                        part_size: Some(settings.part_mb * 1024 * 1024).filter(|size| *size > 0),
+                        dictionary: settings.dictionary,
+                        solid: settings.solid,
                     };
                     create_archive(&opts, tracker, cancel)?
                 };
@@ -436,17 +462,19 @@ fn check_created(
     if !remove_originals {
         return Ok(", checked".to_owned());
     }
+    let kept = recycle(&packed);
+    let moved = packed.len() - kept.len();
+    sum.warnings.extend(kept);
+    Ok(format!(", checked, {moved} originals moved to the Recycle Bin"))
+}
+
+/// Move files to the Recycle Bin. Returns what happened to those that are still there.
+fn recycle(paths: &[PathBuf]) -> Vec<String> {
     #[cfg(windows)]
-    {
-        let kept = shell::recycle(&packed);
-        let moved = packed.len() - kept.len();
-        for (path, reason) in kept {
-            sum.warnings.push(format!("'{}' was kept: {reason}", path.display()));
-        }
-        Ok(format!(", checked, {moved} originals moved to the Recycle Bin"))
-    }
+    let kept = shell::recycle(paths);
     #[cfg(not(windows))]
-    Ok(", checked".to_owned())
+    let kept = paths.iter().map(|p| (p.clone(), "there is no Recycle Bin".to_owned()));
+    kept.into_iter().map(|(path, reason)| format!("'{}' was kept: {reason}", path.display())).collect()
 }
 
 /// Let WinRAR's own `Rar.exe` build the archive under a temporary name, then move it into place.
@@ -538,6 +566,7 @@ enum Event {
     Job(Result<JobOutput, RustyRarError>),
     BatchItem(batch::TaskResult),
     LaunchFailed(String),
+    Disk(disk::Answer),
     #[cfg(windows)]
     Update(UpdateState),
 }
@@ -576,15 +605,20 @@ struct RustyRarApp {
     /// Jobs that follow the running one, and the results of those before it.
     queue: VecDeque<Job>,
     results: Vec<(String, Result<String, String>)>,
-    logo_tex: Option<egui::TextureHandle>,
 
     // Open archive state
     listing: Option<Arc<ArchiveListing>>,
     /// Password entered for the archive at `password_path`.
     archive_password: Option<String>,
     password_path: Option<PathBuf>,
+    /// The character set of names in that archive.
+    names: NameEncoding,
+    ask_names: bool,
     filter: String,
     view: entries::EntryView,
+    disk: disk::DiskView,
+    /// A path that is being typed into the address bar.
+    typed_path: Option<String>,
     edit_dialog: Option<entries::EditDialog>,
     batch: Option<batch::Batch>,
     show_info: bool,
@@ -609,17 +643,7 @@ struct RustyRarApp {
     last_error: Option<String>,
     toast: Option<String>,
 
-    // Create archive modal
-    show_create: bool,
-    create_inputs: Vec<PathBuf>,
-    create_format: ArchiveFormat,
-    create_level: CompressionLevel,
-    create_password: String,
-    /// Index into `PART_SIZES`; one past its end means `create_part_mb`.
-    create_part: usize,
-    create_part_mb: u64,
-    create_verify: bool,
-    remove_originals: bool,
+    create: create::CreateForm,
 
     // Settings modal
     show_settings: bool,
@@ -646,17 +670,6 @@ struct RustyRarApp {
 impl RustyRarApp {
     fn new(cc: &eframe::CreationContext<'_>, mode: LaunchMode) -> Self {
         theme::setup_fonts(&cc.egui_ctx);
-        let logo_tex = {
-            let bytes = include_bytes!("../../../desktop/src-tauri/icons/128x128.png");
-            image::load_from_memory(bytes).ok().map(|img| {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                cc.egui_ctx
-                    .load_texture("logo", color_image, egui::TextureOptions::LINEAR)
-            })
-        };
-
         let saved_rar = Self::load_rar_exe_path()
             .or_else(|| Self::detect_rar_exe().map(|p| p.to_string_lossy().into_owned()))
             .unwrap_or_default();
@@ -669,12 +682,15 @@ impl RustyRarApp {
             quick: matches!(mode, LaunchMode::Quick(_)),
             queue: VecDeque::new(),
             results: Vec::new(),
-            logo_tex,
             listing: None,
             archive_password: None,
             password_path: None,
+            names: NameEncoding::Auto,
+            ask_names: false,
             filter: String::new(),
             view: Default::default(),
+            disk: Default::default(),
+            typed_path: None,
             edit_dialog: None,
             batch: None,
             show_info: false,
@@ -693,16 +709,7 @@ impl RustyRarApp {
             dragged: Vec::new(),
             last_error: None,
             toast: None,
-            show_create: false,
-            create_inputs: Vec::new(),
-            create_format: ArchiveFormat::Zip,
-            create_level: CompressionLevel::Normal,
-            create_password: String::new(),
-            create_part: 0,
-            create_part_mb: 50,
-            create_verify: Self::load_setting("verify_new_archives").and_then(|v| v.as_bool())
-                != Some(false),
-            remove_originals: false,
+            create: create::CreateForm::load(),
             show_settings: false,
             rar_exe_path: saved_rar,
             #[cfg(windows)]
@@ -729,8 +736,7 @@ impl RustyRarApp {
                 _ => app.receive(paths),
             },
             LaunchMode::Create(inputs) => {
-                app.create_inputs = inputs;
-                app.show_create = true;
+                app.create.open(inputs);
             }
             LaunchMode::Extract(archives) => {
                 app.batch.get_or_insert_with(Default::default).add(archives);
@@ -739,6 +745,10 @@ impl RustyRarApp {
                 app.queue = jobs.into();
                 app.next_job();
             }
+        }
+        app.disk.hidden = Self::load_setting("hidden_files").and_then(|v| v.as_bool()) == Some(true);
+        if !app.quick {
+            app.browse(Self::start_folder(), Vec::new());
         }
         *app.view.flat() = Self::load_setting("flat_view").and_then(|v| v.as_bool()) == Some(true);
         #[cfg(windows)]
@@ -765,6 +775,16 @@ impl RustyRarApp {
         }
     }
 
+    /// The folder that was shown last time, or the downloads.
+    fn start_folder() -> Option<PathBuf> {
+        let last = Self::load_setting("folder").and_then(|v| v.as_str().map(PathBuf::from));
+        #[cfg(windows)]
+        let home = || shell::downloads();
+        #[cfg(not(windows))]
+        let home = || std::env::var_os("HOME").map(PathBuf::from);
+        last.or_else(home)
+    }
+
     fn open_archive(&mut self, path: PathBuf) {
         self.start(Job::Open(path));
     }
@@ -774,8 +794,8 @@ impl RustyRarApp {
         if paths.is_empty() {
             return;
         }
-        if self.show_create {
-            self.create_inputs.extend(paths);
+        if self.create.shown {
+            self.create.inputs.extend(paths);
             return;
         }
         let editing = self.listing.is_some() && self.view.editable;
@@ -794,14 +814,15 @@ impl RustyRarApp {
         } else if editing {
             self.offer_to_add(paths);
         } else {
-            self.create_inputs = paths;
-            self.show_create = true;
+            self.create.open(paths);
         }
     }
 
     fn window_open(&self) -> bool {
-        self.show_create
+        self.create.shown
             || self.show_settings
+            || self.ask_names
+            || self.disk.dialog.is_some()
             || self.batch.is_some()
             || self.prompt.is_some()
             || self.edit_dialog.is_some()
@@ -819,6 +840,7 @@ impl RustyRarApp {
             selected: Vec::new(),
             existing: OnExisting::Fail,
             unlimited: false,
+            smart: false,
         });
     }
 
@@ -854,6 +876,7 @@ impl RustyRarApp {
             // Archives that are extracted together often share a password.
             if self.password_path.as_deref() != Some(path) && !self.quick {
                 self.archive_password = None;
+                self.names = NameEncoding::Auto;
                 self.password_path = Some(path.to_path_buf());
             }
         }
@@ -869,6 +892,7 @@ impl RustyRarApp {
 
         let env = JobEnv {
             password: self.archive_password.clone(),
+            names: self.names,
             rar_exe: PathBuf::from(self.rar_exe_path.trim()),
             cancel: self.cancel.clone(),
             shared: self.shared.clone(),
@@ -1060,6 +1084,10 @@ impl RustyRarApp {
     fn poll_shared(&mut self) {
         let events = std::mem::take(&mut self.shared.lock().unwrap().events);
         for event in events {
+            if matches!(event, Event::Job(_)) && !self.quick {
+                // The job may have written into the folder on the screen.
+                self.refresh_disk();
+            }
             match event {
                 Event::Job(Ok(output)) => {
                     self.job_finished(output);
@@ -1074,6 +1102,7 @@ impl RustyRarApp {
                     }
                 }
                 Event::LaunchFailed(text) => self.last_error = Some(text),
+                Event::Disk(answer) => self.disk_answered(answer),
                 #[cfg(windows)]
                 Event::Update(state) => self.update = state,
             }
@@ -1114,10 +1143,7 @@ impl RustyRarApp {
                     sum.elapsed_ms as f64 / 1000.0
                 );
                 if !self.quick {
-                    self.show_create = false;
-                    self.create_password.clear();
-                    self.create_inputs.clear();
-                    self.remove_originals = false;
+                    self.create.finished();
                     self.open_archive(sum.output_path);
                 }
                 self.toast = Some(toast);
@@ -1125,7 +1151,10 @@ impl RustyRarApp {
             }
             JobOutput::Edited(sum, listing) => {
                 let done = match &self.last_job {
-                    Some(Job::Edit { edit: ArchiveEdit::Add { .. }, .. }) => "Added",
+                    Some(Job::Edit { edit: ArchiveEdit::Add { mode, .. }, .. }) => match mode {
+                        AddMode::Fail | AddMode::Replace => "Added",
+                        _ => "Updated",
+                    },
                     Some(Job::Edit { edit: ArchiveEdit::Delete(_), .. }) => "Deleted",
                     Some(Job::Edit { edit: ArchiveEdit::Replace { .. }, .. }) => "Saved",
                     _ => "Renamed",
@@ -1134,7 +1163,10 @@ impl RustyRarApp {
                     1 => "1 entry".to_owned(),
                     n => format!("{n} entries"),
                 };
-                self.toast = Some(format!("{done} {count}"));
+                self.toast = Some(match sum.files_processed {
+                    0 => "The archive is up to date, so nothing was changed".to_owned(),
+                    _ => format!("{done} {count}"),
+                });
                 self.warnings.extend(sum.warnings);
                 self.saved_back(Ok(()));
                 // A file may go back to an archive that is no longer shown.
@@ -1143,6 +1175,10 @@ impl RustyRarApp {
             JobOutput::Hashed(rows) => {
                 self.toast = Some("Checksums are ready".to_owned());
                 self.hashes = Some(rows);
+            }
+            JobOutput::Recycled(moved, kept) => {
+                self.toast = Some(format!("Moved {moved} items to the Recycle Bin"));
+                self.warnings.extend(kept);
             }
             JobOutput::Unpacked(unpacked) => {
                 let Some(Job::OpenEntry { archive, entry, with }) = self.last_job.clone() else {
@@ -1155,7 +1191,7 @@ impl RustyRarApp {
                 opened::launch(unpacked.file.clone(), with, editor, shared, self.ctx.clone());
                 let password = self.archive_password.clone();
                 let editable = self.view.editable;
-                self.opened.push(opened::OpenedFile::new(archive, password, editable, entry, unpacked));
+                self.opened.push(opened::OpenedFile::new(archive, password, self.names, editable, entry, unpacked));
                 self.toast = Some("Changes that you save in the program can go back to the archive".to_owned());
             }
             JobOutput::BatchDone => match self.batch.as_ref().map(|b| b.summary()) {
@@ -1221,8 +1257,12 @@ impl RustyRarApp {
 
 impl eframe::App for RustyRarApp {
     /// Dragged files go away with the program.
-    #[cfg(windows)]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.quick {
+            let folder = self.disk.place().and_then(Path::to_str).map(str::to_owned);
+            Self::save_setting("folder", folder.into());
+        }
+        #[cfg(windows)]
         self.dragged.clear();
         self.opened.clear();
     }
@@ -1344,15 +1384,13 @@ fn has_mode(mode: &std::cell::Cell<Option<LaunchMode>>) -> bool {
 mod tests {
     use super::*;
 
-    fn create(dir: &Path, inputs: &[&str], part_size: Option<u64>, remove_originals: bool) -> (OperationSummary, String) {
+    fn create(dir: &Path, inputs: &[&str], part_mb: u64, remove_originals: bool) -> (OperationSummary, String) {
         let job = Job::Create {
             inputs: inputs.iter().map(|i| dir.join(i)).collect(),
             output: dir.join("holds/x.zip"),
-            format: ArchiveFormat::Zip,
-            level: CompressionLevel::Store,
+            settings: create::Settings { level: CompressionLevel::Store, part_mb, ..Default::default() },
             password: Some("pw".to_owned()),
             overwrite: true,
-            part_size,
             verify: true,
             remove_originals,
         };
@@ -1365,7 +1403,7 @@ mod tests {
 
     fn sample() -> tempfile::TempDir {
         let tmp = tempfile::TempDir::new().unwrap();
-        for (name, data) in [("one.txt", vec![1; 9]), ("d/sub/two.bin", vec![2; 200_000]), ("holds/three.txt", vec![3; 9])] {
+        for (name, data) in [("one.txt", vec![1; 9]), ("d/sub/two.bin", vec![2; 2_000_000]), ("holds/three.txt", vec![3; 9])] {
             let path = tmp.path().join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, data).unwrap();
@@ -1376,7 +1414,7 @@ mod tests {
     #[test]
     fn a_new_split_archive_is_checked() {
         let tmp = sample();
-        let (sum, note) = create(tmp.path(), &["one.txt", "d", "holds"], Some(64 * 1024), false);
+        let (sum, note) = create(tmp.path(), &["one.txt", "d", "holds"], 1, false);
         assert_eq!(note, ", checked");
         assert_eq!(sum.warnings, [String::new(); 0]);
         assert!(sum.output_path.ends_with("x.zip.001"));
@@ -1389,7 +1427,7 @@ mod tests {
     #[ignore]
     fn originals_go_to_the_recycle_bin_except_the_folder_with_the_archive() {
         let tmp = sample();
-        let (sum, note) = create(tmp.path(), &["one.txt", "d", "holds"], None, true);
+        let (sum, note) = create(tmp.path(), &["one.txt", "d", "holds"], 0, true);
         assert_eq!(note, ", checked, 2 originals moved to the Recycle Bin");
         assert_eq!(sum.warnings.len(), 1, "{:?}", sum.warnings);
         assert!(!tmp.path().join("one.txt").exists() && !tmp.path().join("d").exists());

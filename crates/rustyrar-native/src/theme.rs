@@ -534,12 +534,13 @@ pub fn file_icon(name: &str, is_dir: bool, dark: bool) -> (&'static str, Color32
     let purple = color((184, 146, 248), (122, 76, 206));
     let gray = color((158, 161, 174), (112, 116, 130));
     match &*ext {
-        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "zst" | "tzst" | "xz" | "txz" | "bz2" | "tbz2" | "jar" => {
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "zst" | "tzst" | "xz" | "txz" | "bz2" | "tbz2" | "jar" | "cab" => {
             (icon::FILE_ZIP, color((249, 146, 82), (205, 88, 24)))
         }
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff" => {
             (icon::FILE_IMAGE, purple)
         }
+        "iso" | "udf" | "wim" => (icon::DISC, blue),
         "pdf" => (icon::FILE_PDF, red),
         "doc" | "docx" | "odt" | "rtf" => (icon::FILE_DOC, blue),
         "xls" | "xlsx" | "ods" | "csv" => (icon::FILE_XLS, green),

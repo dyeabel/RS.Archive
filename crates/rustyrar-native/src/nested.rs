@@ -8,6 +8,7 @@ use rustyrar_core::archive_folder_stem;
 pub struct Outer {
     pub listing: Arc<ArchiveListing>,
     password: Option<String>,
+    names: NameEncoding,
     /// The folder that was shown.
     dir: String,
     /// The inner archive, and where it was unpacked to.
@@ -24,10 +25,11 @@ impl RustyRarApp {
         let password = self.archive_password.clone();
         let file = unpacked.file.clone();
         let archive = listing.archive_path.clone();
-        let copy = OpenedFile::shown(archive, password.clone(), self.view.editable, entry.clone(), unpacked);
+        let copy = OpenedFile::shown(archive, password.clone(), self.names, self.view.editable, entry.clone(), unpacked);
         let outer = Outer {
             listing,
             password,
+            names: self.names,
             dir: self.view.dir().to_owned(),
             entry,
             file: file.clone(),
@@ -40,6 +42,7 @@ impl RustyRarApp {
     pub fn abandon_entering(&mut self) {
         if let Some((outer, _)) = self.entering.take() {
             self.archive_password = outer.password;
+            self.names = outer.names;
             self.password_path = Some(outer.listing.archive_path.clone());
         }
     }
@@ -83,6 +86,7 @@ impl RustyRarApp {
             return;
         };
         self.archive_password = back.password;
+        self.names = back.names;
         self.password_path = Some(back.listing.archive_path.clone());
         self.filter.clear();
         self.toast = None;
@@ -91,23 +95,34 @@ impl RustyRarApp {
         self.listing = Some(back.listing);
     }
 
-    pub fn close_archive(&mut self) {
+    pub fn forget_archive(&mut self) {
         self.leave(0);
         self.listing = None;
         self.filter.clear();
     }
 
-    /// One folder up, and from the top level of an inner archive to the outer one.
+    /// Show the folder that the archive is in.
+    pub fn close_archive(&mut self) {
+        let Some(path) = self.outermost().map(Path::to_path_buf) else {
+            return;
+        };
+        self.forget_archive();
+        self.browse(path.parent().map(Path::to_path_buf), vec![path]);
+    }
+
+    /// One folder up, and from the top level of an archive to where it is.
     pub fn go_up(&mut self, busy: bool) {
         if !self.view.dir().is_empty() {
             self.view.go_up();
         } else if !busy && !self.outer.is_empty() {
             self.step_out(self.outer.len() - 1);
+        } else if !busy {
+            self.close_archive();
         }
     }
 
     pub fn can_go_up(&self, busy: bool) -> bool {
-        !self.view.dir().is_empty() || (!busy && !self.outer.is_empty())
+        !busy || !self.view.dir().is_empty()
     }
 
     /// Show a changed listing wherever its archive is open.

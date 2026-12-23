@@ -79,6 +79,7 @@ pub fn stage(
             selected_entries: Vec::new(),
             existing: OnExisting::Fail,
             max_output_bytes: None,
+            names: Default::default(),
         };
         extract_archive(
             &options,

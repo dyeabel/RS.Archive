@@ -2,12 +2,19 @@
 
 use super::*;
 use theme::{icon, semi};
-use egui_extras::{Column, TableBuilder};
 use rustyrar_core::{ArchiveEdit, supports_edit, volume_paths};
+use table::{Line, Selection, Table, sort_by};
 use std::collections::BTreeSet;
 
-const COLUMNS: [&str; 7] = ["Name", "Size", "Type", "Packed", "Ratio", "Modified", "Method"];
-const WIDTHS: [f32; 7] = [0.0, 84.0, 84.0, 84.0, 70.0, 125.0, 80.0];
+const COLUMNS: [(&str, f32); 7] = [
+    ("Name", 0.0),
+    ("Size", 84.0),
+    ("Type", 84.0),
+    ("Packed", 84.0),
+    ("Ratio", 70.0),
+    ("Modified", 125.0),
+    ("Method", 80.0),
+];
 
 /// One line of the list. A folder may exist only as a part of longer paths.
 #[derive(Clone, Default, Debug)]
@@ -43,15 +50,13 @@ pub struct EntryView {
     shown: Look,
     look: Look,
     rows: Vec<Row>,
-    /// Selected rows.
-    selected: BTreeSet<usize>,
-    anchor: usize,
+    pub selection: Selection,
     pub editable: bool,
 }
 
-fn kind(row: &Row) -> String {
-    match row.name.rsplit_once('.') {
-        _ if row.is_dir => "File folder".to_owned(),
+pub fn kind(name: &str, is_dir: bool) -> String {
+    match name.rsplit_once('.') {
+        _ if is_dir => "File folder".to_owned(),
         Some((_, ext)) => format!("{} File", ext.to_ascii_uppercase()),
         None => "File".to_owned(),
     }
@@ -119,7 +124,7 @@ fn build_rows(entries: &[ArchiveEntry], look: &Look) -> Vec<Row> {
     }
 
     let text = |r: &Row| match (look.sort.0, r.entry.map(|i| &entries[i])) {
-        (2, _) => kind(r).to_lowercase(),
+        (2, _) => kind(&r.name, r.is_dir).to_lowercase(),
         (5, Some(e)) => e.modified.clone().unwrap_or_default(),
         (6, Some(e)) => e.method.clone().unwrap_or_default(),
         _ => String::new(),
@@ -175,37 +180,11 @@ impl EntryView {
         self.rows = build_rows(&listing.entries, &self.look);
         self.listing = Some(listing.clone());
         self.shown = self.look.clone();
-        self.selected.clear();
-        self.anchor = 0;
-    }
-
-    fn click(&mut self, row: usize, modifiers: egui::Modifiers) {
-        if modifiers.shift {
-            let range = self.anchor.min(row)..=self.anchor.max(row);
-            if !modifiers.command {
-                self.selected.clear();
-            }
-            self.selected.extend(range);
-            return;
-        }
-        if !modifiers.command {
-            self.selected.clear();
-        }
-        if !self.selected.remove(&row) {
-            self.selected.insert(row);
-        }
-        self.anchor = row;
-    }
-
-    /// Before a menu or a drag: keep a selection that the row belongs to.
-    fn include(&mut self, row: usize) {
-        if !self.selected.contains(&row) {
-            self.click(row, egui::Modifiers::NONE);
-        }
+        self.selection.clear();
     }
 
     pub fn selected_rows(&self) -> impl Iterator<Item = &Row> {
-        self.selected.iter().map(|&row| &self.rows[row])
+        self.selection.iter().map(|row| &self.rows[row])
     }
 
     pub fn selected_paths(&self) -> Vec<String> {
@@ -213,11 +192,11 @@ impl EntryView {
     }
 
     pub fn selected_count(&self) -> usize {
-        self.selected.len()
+        self.selection.len()
     }
 
     fn single(&self) -> Option<&Row> {
-        self.selected_rows().next().filter(|_| self.selected.len() == 1)
+        self.selection.single().map(|row| &self.rows[row])
     }
 
     /// Show an archive again as it was left.
@@ -227,7 +206,7 @@ impl EntryView {
         self.look.dir = dir;
         self.refresh(listing, "");
         if let Some(row) = self.rows.iter().position(|r| r.path == entry) {
-            self.click(row, egui::Modifiers::NONE);
+            self.selection.set([row]);
         }
     }
 
@@ -248,16 +227,12 @@ impl EntryView {
         &mut self.look.flat
     }
 
-    fn sort_by(&mut self, column: usize) {
-        let (current, reversed) = self.look.sort;
-        self.look.sort = (column, column == current && !reversed);
-    }
 }
 
 pub enum EditDialog {
     Rename { from: String, to: String },
     Delete(Vec<String>),
-    Add { inputs: Vec<PathBuf>, folder: String },
+    Add { inputs: Vec<PathBuf>, folder: String, mode: AddMode },
     /// Open a file that can run code.
     Run(String),
 }
@@ -273,6 +248,7 @@ pub enum EntryAction {
     Delete,
     AddFiles,
     AddFolder,
+    Update,
 }
 
 impl RustyRarApp {
@@ -306,6 +282,7 @@ impl RustyRarApp {
         button(ui, (icon::TRASH, "Delete...", "Del"), edit && count > 0, true, EntryAction::Delete);
         button(ui, (icon::FILE_PLUS, "Add Files...", ""), edit, true, EntryAction::AddFiles);
         button(ui, (icon::FOLDER_PLUS, "Add Folder...", ""), edit, true, EntryAction::AddFolder);
+        button(ui, (icon::ARROWS_CLOCKWISE, "Update from Folder...", ""), edit, true, EntryAction::Update);
         theme::menu_separator(ui);
         button(ui, (icon::INFO, "Info", "Alt+Enter"), true, false, EntryAction::Info);
         action
@@ -358,6 +335,7 @@ impl RustyRarApp {
                         selected,
                         existing: OnExisting::Fail,
                         unlimited: false,
+                        smart: false,
                     });
                 }
             }
@@ -376,6 +354,16 @@ impl RustyRarApp {
             EntryAction::AddFolder => {
                 self.offer_to_add(dialogs::pick_folder_dialog("Select Folder to Add").into_iter().collect());
             }
+            EntryAction::Update => {
+                if let Some(input) = dialogs::pick_folder_dialog("Select Folder to Update From") {
+                    let name = input.file_name().unwrap_or_default().to_string_lossy();
+                    // The folder itself may be on the screen, or the one that it lies in.
+                    let dir = self.view.dir();
+                    let folder = if dir.rsplit('/').next() == Some(&*name) { parent(dir) } else { dir };
+                    let folder = folder.to_owned();
+                    self.edit_dialog = Some(EditDialog::Add { inputs: vec![input], folder, mode: AddMode::Update });
+                }
+            }
             _ => {}
         }
     }
@@ -390,7 +378,7 @@ impl RustyRarApp {
             Some(one) => parent(&one.path).to_owned(),
             None => self.view.dir().to_owned(),
         };
-        self.edit_dialog = Some(EditDialog::Add { inputs, folder });
+        self.edit_dialog = Some(EditDialog::Add { inputs, folder, mode: AddMode::Fail });
     }
 
     fn entry_keys(&mut self, ctx: &egui::Context) {
@@ -398,12 +386,6 @@ impl RustyRarApp {
             return;
         }
         let key = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
-        if key(egui::Modifiers::COMMAND, egui::Key::A) {
-            self.view.selected = (0..self.view.rows.len()).collect();
-        }
-        if key(egui::Modifiers::NONE, egui::Key::Escape) {
-            self.view.selected.clear();
-        }
         if key(egui::Modifiers::NONE, egui::Key::Delete) {
             self.entry_action(EntryAction::Delete);
         }
@@ -420,9 +402,11 @@ impl RustyRarApp {
         if key(egui::Modifiers::NONE, egui::Key::F4) {
             self.entry_action(EntryAction::Open(OpenWith::Editor));
         }
-        if key(egui::Modifiers::NONE, egui::Key::Backspace) {
-            self.go_up(false);
+        if key(egui::Modifiers::NONE, egui::Key::Backspace) || key(egui::Modifiers::ALT, egui::Key::ArrowUp) {
+            return self.go_up(false);
         }
+        let EntryView { selection, rows, .. } = &mut self.view;
+        selection.keys(ctx, rows.len(), |row| &rows[row].name);
     }
 
     pub fn draw_entries(&mut self, ui: &mut egui::Ui, listing: &Arc<ArchiveListing>, busy: bool) {
@@ -435,133 +419,44 @@ impl RustyRarApp {
                 return;
             }
         }
-        let modifiers = ui.input(|i| i.modifiers);
-        let sense = if cfg!(windows) {
-            egui::Sense::click_and_drag()
-        } else {
-            egui::Sense::click()
+        let table = Table {
+            id: "archive",
+            columns: &COLUMNS,
+            narrow: &[0, 1, 2, 5],
+            sort: self.view.look.sort,
+            rows: self.view.rows.len(),
+            scroll_to: self.view.selection.scroll_to.take(),
         };
-        let view = &self.view;
-        let (mut clicked, mut menu_on, mut dragged, mut action) = (None, None, None, None);
-        let (mut opened, mut sort) = (None, None);
-        ui.style_mut().interaction.selectable_labels = false;
-        // Lines between the columns only show up under the mouse.
-        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
-        ui.spacing_mut().item_spacing = egui::vec2(10.0, 1.0);
-        let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        // A narrow window shows the more important columns.
-        let shown: &[usize] = if ui.available_width() < 860.0 {
-            &[0, 1, 2, 5]
-        } else {
-            &[0, 1, 2, 3, 4, 5, 6]
-        };
-        // Names get the space that the other columns leave.
-        let widths_id = egui::Id::new(("column widths", shown.len()));
-        let others: f32 = ui
-            .data(|d| d.get_temp::<Vec<f32>>(widths_id))
-            .unwrap_or_else(|| shown.iter().map(|c| WIDTHS[*c]).collect())[1..]
-            .iter()
-            .sum();
-        let spacing = ui.spacing();
-        let gaps = spacing.item_spacing.x * (shown.len() - 1) as f32 + spacing.scroll.allocated_width();
-        let name_width = (ui.available_width() - others - gaps - 1.0).max(180.0);
-        ScrollArea::horizontal().auto_shrink([false; 2]).show(ui, |ui| {
-            let mut table = TableBuilder::new(ui)
-                .id_salt(shown.len())
-                .striped(false)
-                .resizable(true)
-                .sense(sense)
-                .drag_to_scroll(false)
-                .auto_shrink([false; 2])
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::exact(name_width).resizable(false));
-            for column in &shown[1..] {
-                table = table.column(Column::initial(WIDTHS[*column]).at_least(40.0).clip(true));
+        let view = &self.view;
+        let line = |row: usize| {
+            let row = &view.rows[row];
+            let entry = row.entry.map(|i| &listing.entries[i]);
+            Line {
+                icon: theme::file_icon(&row.name, row.is_dir, dark),
+                locked: entry.is_some_and(|e| e.encrypted),
+                texts: columns(row, entry).into(),
             }
-            table
-                .header(30.0, |mut header| {
-                    for &column in shown {
-                        let title = COLUMNS[column];
-                        let arrow = match view.look.sort {
-                            (c, false) if c == column => icon::CARET_UP,
-                            (c, true) if c == column => icon::CARET_DOWN,
-                            _ => "",
-                        };
-                        header.col(|ui| {
-                            let title = theme::muted(ui, format!("{title} {arrow}"));
-                            if ui.add(egui::Button::new(title).frame(false)).clicked() {
-                                sort = Some(column);
-                            }
-                        });
-                    }
-                })
-                .body(|mut body| {
-                    let widths = body.widths().to_vec();
-                    body.ui_mut().data_mut(|d| d.insert_temp(widths_id, widths));
-                    body.rows(30.0, view.rows.len(), |mut row| {
-                        let index = row.index();
-                        let selected = view.selected.contains(&index);
-                        row.set_selected(selected);
-                        let line = &view.rows[index];
-                        let entry = line.entry.map(|i| &listing.entries[i]);
-                        let texts = columns(line, entry);
-                        for &column in shown {
-                            let text = &texts[column];
-                            row.col(|ui| {
-                                if column == 0 {
-                                    ui.add_space(4.0);
-                                    let (glyph, color) = theme::file_icon(&line.name, line.is_dir, dark);
-                                    theme::show_icon(ui, glyph, 18.0, color, true);
-                                    if entry.is_some_and(|e| e.encrypted) {
-                                        theme::show_icon(ui, icon::LOCK_SIMPLE, 13.0, p.warn, true);
-                                    }
-                                }
-                                let color = if column == 0 || selected { p.text } else { p.muted };
-                                ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
-                            });
-                        }
-                        let response = row.response();
-                        if response.clicked() {
-                            clicked = Some(index);
-                        }
-                        if response.double_clicked() {
-                            opened = Some(index);
-                        }
-                        if response.secondary_clicked() {
-                            menu_on = Some(index);
-                        }
-                        if response.drag_started_by(egui::PointerButton::Primary) {
-                            dragged = Some(index);
-                        }
-                        response.context_menu(|ui| {
-                            action = action.or(Self::entry_menu(ui, view, !busy));
-                        });
-                    });
-                });
-        });
-        if let Some(row) = clicked {
-            // Also takes the keyboard away from the filter box.
-            ui.memory_mut(|m| m.stop_text_input());
-            self.view.click(row, modifiers);
+        };
+        let out = table.show(ui, &view.selection, line, |ui| Self::entry_menu(ui, view, !busy));
+        self.view.selection.apply(ui, &out);
+        if out.clicked.is_some() {
             self.toast = None;
             self.last_error = None;
         }
-        if let Some(column) = sort {
-            self.view.sort_by(column);
+        if let Some(column) = out.sort {
+            self.view.look.sort = sort_by(self.view.look.sort, column);
         }
-        if let Some(row) = opened.filter(|_| !busy) {
-            self.view.selected = [row].into();
+        let mut action = out.action;
+        if let Some(row) = out.opened.filter(|_| !busy) {
+            self.view.selection.only(row);
             action = Some(EntryAction::Open(OpenWith::Default));
-        }
-        if let Some(row) = menu_on.or(dragged) {
-            self.view.include(row);
         }
         if let Some(action) = action {
             self.entry_action(action);
         }
         #[cfg(windows)]
-        if dragged.is_some() && !busy {
+        if out.dragged && !busy {
             self.drag_selected(listing);
         }
     }
@@ -586,7 +481,7 @@ impl RustyRarApp {
         } else {
             self.toast = None;
             self.last_error = None;
-            shell::drag_out(path, password, &selected)
+            shell::drag_out(path, password, self.names, &selected)
         };
         match result {
             Ok(None) => {}
@@ -612,11 +507,12 @@ impl RustyRarApp {
         let title = match &dialog {
             EditDialog::Rename { .. } => ("Rename", icon::CURSOR_TEXT),
             EditDialog::Delete(_) => ("Delete", icon::TRASH),
-            EditDialog::Add { .. } => ("Add to Archive", icon::FILE_PLUS),
+            EditDialog::Add { mode: AddMode::Fail | AddMode::Replace, .. } => ("Add to Archive", icon::FILE_PLUS),
+            EditDialog::Add { .. } => ("Update Archive", icon::ARROWS_CLOCKWISE),
             EditDialog::Run(_) => ("Open Program", icon::WARNING),
         };
         let (mut go, mut cancel, mut new_archive) = (false, false, false);
-        let closed = theme::dialog(ctx, title.0, title.1, 460.0, true, |ui| {
+        let closed = theme::dialog(ctx, title.0, title.1, 500.0, true, |ui| {
             let (label, ready) = match &mut dialog {
                 EditDialog::Rename { from, to } => {
                     ui.label("New name, with the folder it is in:");
@@ -637,12 +533,28 @@ impl RustyRarApp {
                     ui.label("This file can run a program and change your computer. Open it only if you trust the archive.");
                     ("Open", true)
                 }
-                EditDialog::Add { inputs, folder } => {
+                EditDialog::Add { inputs, folder, mode } => {
                     ui.label(format!("Add to {name}:"));
                     list(ui, inputs.iter().map(|p| p.to_string_lossy()));
                     ui.label("Folder in the archive");
                     ui.add(theme::input(folder).hint_text("Top level").desired_width(f32::INFINITY));
-                    ("Add", true)
+                    let choices = [
+                        (AddMode::Fail, "Ask", "You are asked if something is in the archive already."),
+                        (AddMode::Replace, "Replace all", "Everything is packed again."),
+                        (AddMode::Update, "Update", "New files are added, and changed ones replaced. Best for backups."),
+                        (AddMode::Freshen, "Only existing", "Changed files are replaced, and no new ones added."),
+                        (AddMode::Sync, "Exact copy", ""),
+                    ];
+                    ui.label("Files that are in the archive already");
+                    theme::segmented(ui, mode, &choices.map(|(mode, label, _)| (mode, label)));
+                    if *mode == AddMode::Sync {
+                        let color = theme::palette(ui).warn;
+                        let text = "Like Update. Files that are no longer in the folder on the disk are removed from the archive too.";
+                        theme::note(ui, icon::WARNING, color, text);
+                    } else if let Some((.., about)) = choices.iter().find(|(m, ..)| m == mode) {
+                        ui.label(theme::muted(ui, *about));
+                    }
+                    (if matches!(mode, AddMode::Fail | AddMode::Replace) { "Add" } else { "Update" }, true)
                 }
             };
             theme::footer(ui, |ui| {
@@ -658,8 +570,7 @@ impl RustyRarApp {
         });
         if new_archive {
             if let EditDialog::Add { inputs, .. } = dialog {
-                self.create_inputs = inputs;
-                self.show_create = true;
+                self.create.open(inputs);
             }
         } else if go {
             let edit = match dialog {
@@ -673,11 +584,11 @@ impl RustyRarApp {
                 }
                 EditDialog::Rename { from, to } => ArchiveEdit::Rename { from, to },
                 EditDialog::Delete(paths) => ArchiveEdit::Delete(paths),
-                EditDialog::Add { inputs, folder } => ArchiveEdit::Add {
+                EditDialog::Add { inputs, folder, mode } => ArchiveEdit::Add {
                     inputs,
                     folder,
-                    level: self.create_level,
-                    overwrite: false,
+                    level: self.create.settings.level,
+                    mode,
                 },
             };
             self.start(Job::Edit { archive, edit });
@@ -687,7 +598,7 @@ impl RustyRarApp {
     }
 }
 
-fn list(ui: &mut egui::Ui, items: impl ExactSizeIterator<Item = impl AsRef<str>>) {
+pub fn list(ui: &mut egui::Ui, items: impl ExactSizeIterator<Item = impl AsRef<str>>) {
     const SHOWN: usize = 8;
     let more = items.len().saturating_sub(SHOWN);
     theme::card(ui, |ui| {
@@ -711,7 +622,7 @@ fn columns(row: &Row, entry: Option<&ArchiveEntry>) -> [String; 7] {
     [
         row.name.clone(),
         bytes(row.size),
-        kind(row),
+        kind(&row.name, row.is_dir),
         packed,
         ratio(row).map(|r| format!("{:.1}%", r.max(0.0))).unwrap_or_default(),
         modified.chars().take(16).collect::<String>().replace('T', " "),
@@ -776,7 +687,7 @@ fn selection_facts(view: &EntryView, entries: &[ArchiveEntry]) -> Vec<(&'static 
     facts
 }
 
-fn exact(bytes: u64) -> String {
+pub fn exact(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} bytes");
     }
@@ -839,7 +750,8 @@ impl RustyRarApp {
                         facts(ui, "Archive", archive_facts(listing, file, self.view.editable));
                     }
                     None => {
-                        ui.label(theme::muted(ui, "Open an archive to see its details here."));
+                        let title = if self.disk.selection.single().is_some() { "Selection" } else { "Folder" };
+                        facts(ui, title, self.disk_facts());
                     }
                 });
             });
@@ -849,34 +761,7 @@ impl RustyRarApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clicks_select_like_in_explorer() {
-        let mut view = EntryView {
-            rows: vec![Row::default(); 10],
-            ..Default::default()
-        };
-        let selected = |v: &EntryView| v.selected.iter().copied().collect::<Vec<_>>();
-        let (none, ctrl, shift) = (
-            egui::Modifiers::NONE,
-            egui::Modifiers::COMMAND,
-            egui::Modifiers::SHIFT,
-        );
-        view.click(2, none);
-        view.click(5, shift);
-        assert_eq!(selected(&view), [2, 3, 4, 5]);
-        view.click(1, shift);
-        assert_eq!(selected(&view), [1, 2]);
-        view.click(7, ctrl);
-        view.click(1, ctrl);
-        assert_eq!(selected(&view), [2, 7]);
-        view.include(7);
-        assert_eq!(selected(&view), [2, 7]);
-        view.include(9);
-        assert_eq!(selected(&view), [9]);
-        view.click(9, none);
-        assert_eq!(selected(&view), [9]);
-    }
+    use egui_extras::{Column, TableBuilder};
 
     fn entry(path: &str, size: u64) -> ArchiveEntry {
         let (parent, name) = path.trim_end_matches('/').rsplit_once('/').unwrap_or(("", path));
@@ -930,7 +815,7 @@ mod tests {
         assert_eq!(exact(1_234_567), "1.2 MB (1 234 567 bytes)");
     }
 
-    /// Clicks go through the real table, frame by frame.
+    /// Clicks go through a table like the real one, frame by frame.
     #[test]
     fn a_double_click_is_seen_on_a_row() {
         let ctx = egui::Context::default();

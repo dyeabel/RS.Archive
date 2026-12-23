@@ -7,9 +7,11 @@ use crate::verbs::{COMMANDS, Command, SERVER, class_id};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 
-const EXTS: [&str; 13] = [
+/// Windows installs from .msi files, so they only get the menu.
+const MSI: &str = ".msi";
+const EXTS: [&str; 17] = [
     ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".zst", ".tzst", ".xz", ".txz", ".bz2", ".tbz2",
-    ".001",
+    ".iso", ".cab", ".wim", ".001", MSI,
 ];
 const APP: &str = r"Software\Classes\Applications\rustyrar-desktop.exe";
 const PROG_ID: &str = "RustyRAR.Archive";
@@ -125,6 +127,9 @@ fn add_file_types(root: &RegKey, exe: &str) -> io::Result<()> {
     set(root, CAPABILITIES, "ApplicationDescription", "Opens, creates, and changes archives")?;
     set(root, CAPABILITIES, "ApplicationIcon", &format!("{exe},0"))?;
     for ext in EXTS {
+        if ext == MSI {
+            continue;
+        }
         set(root, &format!(r"{CAPABILITIES}\FileAssociations"), ext, PROG_ID)?;
         set(root, &format!(r"Software\Classes\{ext}\OpenWithProgids"), PROG_ID, "")?;
     }
@@ -199,12 +204,12 @@ pub fn repair() {
     let server = format!(r"{}\LocalServer32", class_key(&COMMANDS[0]));
     let open = format!(r"Software\Classes\{PROG_ID}\shell\open\command");
     if gone(&server)
-        || outdated(&server, format!(r"{}\{MENU}", archive_shell(".xz")))
+        || outdated(&server, format!(r"{}\{MENU}", archive_shell(".iso")))
         || old.is_some_and(|exe| !exe.exists() || Some(&exe) == own.as_ref())
     {
         let _ = set_menu(true);
     }
-    if gone(&open) || outdated(&open, r"Software\Classes\.xz\OpenWithProgids".to_owned()) {
+    if gone(&open) || outdated(&open, r"Software\Classes\.iso\OpenWithProgids".to_owned()) {
         let _ = set_file_types(true);
     }
 }

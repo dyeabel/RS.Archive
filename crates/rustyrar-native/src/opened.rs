@@ -29,6 +29,7 @@ fn stamp(file: &Path) -> Stamp {
 pub struct OpenedFile {
     archive: PathBuf,
     password: Option<String>,
+    names: NameEncoding,
     /// Whether the archive can take the file back.
     editable: bool,
     entry: String,
@@ -49,11 +50,12 @@ pub struct OpenedFile {
 }
 
 impl OpenedFile {
-    pub fn new(archive: PathBuf, password: Option<String>, editable: bool, entry: String, unpacked: Unpacked) -> Self {
+    pub fn new(archive: PathBuf, password: Option<String>, names: NameEncoding, editable: bool, entry: String, unpacked: Unpacked) -> Self {
         let now = stamp(&unpacked.file);
         Self {
             archive,
             password,
+            names,
             editable,
             entry,
             file: unpacked.file,
@@ -69,11 +71,11 @@ impl OpenedFile {
     }
 
     /// An archive in the archive, for this window.
-    pub fn shown(archive: PathBuf, password: Option<String>, editable: bool, entry: String, unpacked: Unpacked) -> Self {
+    pub fn shown(archive: PathBuf, password: Option<String>, names: NameEncoding, editable: bool, entry: String, unpacked: Unpacked) -> Self {
         Self {
             shown: true,
             inside: true,
-            ..Self::new(archive, password, editable, entry, unpacked)
+            ..Self::new(archive, password, names, editable, entry, unpacked)
         }
     }
 
@@ -150,6 +152,7 @@ pub fn unpack(archive: &Path, entry: &str, env: &JobEnv) -> Result<Unpacked, Rus
         selected_entries: vec![entry.to_owned()],
         existing: OnExisting::Fail,
         max_output_bytes: None,
+        names: env.names,
     };
     extract_archive(&opts, 0, &env.tracker(), &env.cancel)?;
     let file = sanitize_extract_path(temp.path(), entry)?;
@@ -237,6 +240,7 @@ impl RustyRarApp {
         // A change during the packing differs from this and is found again.
         self.saving = Some((index, stamp(&file.file)));
         self.archive_password = file.password.clone();
+        self.names = file.names;
         self.password_path = Some(file.archive.clone());
         let job = Job::Edit {
             archive: file.archive.clone(),
@@ -391,6 +395,8 @@ mod tests {
             threads: 1,
             overwrite: false,
             part_size: None,
+            dictionary: None,
+            solid: false,
         };
         create_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new()).unwrap();
         let env = JobEnv {
@@ -400,7 +406,7 @@ mod tests {
         let unpacked = unpack(&archive, "d/a.txt", &env).unwrap();
         let path = unpacked.file.clone();
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
-        let mut file = OpenedFile::new(archive.clone(), None, true, "d/a.txt".into(), unpacked);
+        let mut file = OpenedFile::new(archive.clone(), None, NameEncoding::Auto, true, "d/a.txt".into(), unpacked);
         assert!(!file.look() && !file.unsaved());
 
         write(&path, "new text");
@@ -426,7 +432,7 @@ mod tests {
 
         // An archive in this window is asked about only after it is left.
         let path = again.file.clone();
-        let mut inner = OpenedFile::shown(archive.clone(), None, true, "d/a.txt".into(), again);
+        let mut inner = OpenedFile::shown(archive.clone(), None, NameEncoding::Auto, true, "d/a.txt".into(), again);
         assert!(inner.is_shown_at(&path) && inner.is_from(&archive) && !inner.matters());
         write(&path, "changed inside");
         inner.look();
