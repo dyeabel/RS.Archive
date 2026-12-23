@@ -144,7 +144,7 @@ export async function pickArchiveToOpen(): Promise<string | null> {
     filters: [
       {
         name: "Archives",
-        extensions: ["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "zstd", "tzst"],
+        extensions: ["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "zstd", "tzst", "xz", "txz", "bz2", "tbz2"],
       },
     ],
   });

@@ -48,7 +48,7 @@ impl RustyRarApp {
         self.draw_status_bar(ctx, busy);
         self.draw_info(ctx);
         if has_listing {
-            self.draw_address_bar(ctx);
+            self.draw_address_bar(ctx, busy);
         }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -145,8 +145,7 @@ impl RustyRarApp {
                         }
                         if menu_item(ui, icon::X, "Close Archive", "", ready).clicked() {
                             ui.close_menu();
-                            self.listing = None;
-                            self.filter.clear();
+                            self.close_archive();
                         }
                         menu_separator(ui);
                         if menu_item(ui, icon::SIGN_OUT, "Exit", "Alt+F4", true).clicked() {
@@ -296,7 +295,7 @@ impl RustyRarApp {
     }
 
     /// Where in the archive the list is, and the filter.
-    fn draw_address_bar(&mut self, ctx: &egui::Context) {
+    fn draw_address_bar(&mut self, ctx: &egui::Context, busy: bool) {
         let Some(listing) = self.listing.clone() else {
             return;
         };
@@ -305,9 +304,9 @@ impl RustyRarApp {
             .show(ctx, |ui| {
                 let p = palette(ui);
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!self.view.dir().is_empty(), |ui| {
+                    ui.add_enabled_ui(self.can_go_up(busy), |ui| {
                         if theme::icon_button(ui, icon::ARROW_UP, "Up one folder (Backspace)").clicked() {
-                            self.view.go_up();
+                            self.go_up(busy);
                         }
                     });
                     let filter_width = 230.0;
@@ -317,7 +316,7 @@ impl RustyRarApp {
                         .rounding(8.0)
                         .stroke(Stroke::new(1.0_f32, p.border))
                         .inner_margin(Margin::symmetric(8.0, 1.0));
-                    let mut go = None;
+                    let (mut go, mut out) = (None, None);
                     ui.allocate_ui(egui::vec2(width, 32.0), |ui| {
                         field.show(ui, |ui| {
                             ui.set_width(width - 18.0);
@@ -335,6 +334,14 @@ impl RustyRarApp {
                                             let text = if last { semi(text) } else { RichText::new(text).color(p.muted) };
                                             ui.add(egui::Button::new(text).frame(false))
                                         };
+                                        for (level, outer) in self.outer.iter().enumerate() {
+                                            let path = &outer.listing.archive_path;
+                                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                            if crumb(ui, &name, false).clicked() && !busy {
+                                                out = Some(level);
+                                            }
+                                            theme::show_icon(ui, icon::CARET_RIGHT, 12.0, p.muted, false);
+                                        }
                                         let archive = crumb(ui, &name, dir.is_empty());
                                         if archive.on_hover_text(listing.archive_path.display().to_string()).clicked() {
                                             go = Some(String::new());
@@ -354,6 +361,9 @@ impl RustyRarApp {
                     });
                     if let Some(dir) = go {
                         self.view.go_to(dir);
+                    }
+                    if let Some(level) = out {
+                        self.step_out(level);
                     }
                     let edit = ui.add(
                         theme::input(&mut self.filter)
@@ -461,7 +471,7 @@ impl RustyRarApp {
                 }
             });
             ui.add_space(12.0);
-            ui.label(theme::muted(ui, "ZIP  ·  7Z  ·  RAR  ·  TAR  ·  GZ  ·  ZST"));
+            ui.label(theme::muted(ui, "ZIP  ·  7Z  ·  RAR  ·  TAR  ·  GZ  ·  XZ  ·  BZ2  ·  ZST"));
         });
     }
 
@@ -472,6 +482,8 @@ impl RustyRarApp {
         };
         let p = palette(ui);
         let mut accept = false;
+        let mut existing = OnExisting::Replace;
+        let extracting = matches!(self.last_job, Some(Job::Extract { .. }));
         let label = match &mut prompt {
             Prompt::Password { input, wrong } => {
                 if *wrong {
@@ -494,7 +506,12 @@ impl RustyRarApp {
             Prompt::Overwrite(path) => {
                 ui.label("Some files already exist, for example:");
                 ui.add(egui::Label::new(semi(path.as_str())).wrap());
-                "Replace Existing Files"
+                if extracting {
+                    ui.label(theme::muted(ui, "Keep Both adds a number to the names of the new files."));
+                    "Replace"
+                } else {
+                    "Replace Existing Files"
+                }
             }
             Prompt::SizeLimit(limit) => {
                 ui.label(format!(
@@ -510,10 +527,19 @@ impl RustyRarApp {
                 Prompt::Password { .. } => theme::primary(ui, label, true),
                 _ => theme::danger(ui, label, true),
             };
+            if extracting && matches!(prompt, Prompt::Overwrite(_)) {
+                for (label, choice) in [("Keep Both", OnExisting::KeepBoth), ("Skip", OnExisting::Skip)] {
+                    if theme::secondary(ui, label) {
+                        existing = choice;
+                        accept = true;
+                    }
+                }
+            }
             dismiss = theme::secondary(ui, "Cancel");
         });
         if dismiss {
             let text = "Cancelled.".to_owned();
+            self.abandon_entering();
             if self.quick {
                 self.job_ended(Err(text));
             } else {
@@ -531,14 +557,16 @@ impl RustyRarApp {
         };
         match (&prompt, &mut job) {
             (Prompt::Password { input, .. }, _) => self.archive_password = Some(input.clone()),
-            (
-                Prompt::Overwrite(_),
-                Job::Extract { overwrite, .. }
-                | Job::Edit { edit: ArchiveEdit::Add { overwrite, .. }, .. },
-            ) => *overwrite = true,
-            // The first run checked for conflicts, so whatever exists now is its own output.
-            (Prompt::SizeLimit(_), Job::Extract { overwrite, unlimited, .. }) => {
+            (Prompt::Overwrite(_), Job::Extract { existing: answer, .. }) => *answer = existing,
+            (Prompt::Overwrite(_), Job::Edit { edit: ArchiveEdit::Add { overwrite, .. }, .. }) => {
                 *overwrite = true;
+            }
+            // The first run checked for conflicts, so whatever exists now is its own output.
+            // Any other answer still holds and keeps the user's files.
+            (Prompt::SizeLimit(_), Job::Extract { existing, unlimited, .. }) => {
+                if *existing == OnExisting::Fail {
+                    *existing = OnExisting::Replace;
+                }
                 *unlimited = true;
             }
             _ => {}
@@ -560,6 +588,17 @@ impl RustyRarApp {
         let rar = self.create_format == ArchiveFormat::Rar;
         let rar_exe = self.rar_exe_path.trim();
         let rar_ready = !rar_exe.is_empty() && Path::new(rar_exe).is_file();
+        // One stream holds one file; a TAR in it holds anything.
+        let one_file = matches!(&self.create_inputs[..], [one] if one.is_file());
+        if !one_file {
+            self.create_format = match self.create_format {
+                ArchiveFormat::Gz => ArchiveFormat::TarGz,
+                ArchiveFormat::Xz => ArchiveFormat::TarXz,
+                ArchiveFormat::Bz2 => ArchiveFormat::TarBz2,
+                ArchiveFormat::Zst => ArchiveFormat::TarZst,
+                other => other,
+            };
+        }
         let can_split = matches!(self.create_format, ArchiveFormat::Zip | ArchiveFormat::SevenZ);
         let closed = theme::dialog(ctx, "Create Archive", icon::PACKAGE, 580.0, true, |ui| {
             let p = palette(ui);
@@ -627,10 +666,18 @@ impl RustyRarApp {
                                     ArchiveFormat::SevenZ,
                                     ArchiveFormat::Rar,
                                     ArchiveFormat::TarGz,
+                                    ArchiveFormat::TarXz,
+                                    ArchiveFormat::TarZst,
+                                    ArchiveFormat::TarBz2,
                                     ArchiveFormat::Tar,
+                                    ArchiveFormat::Gz,
+                                    ArchiveFormat::Xz,
                                     ArchiveFormat::Zst,
+                                    ArchiveFormat::Bz2,
                                 ] {
-                                    ui.selectable_value(&mut self.create_format, format, format.label());
+                                    if one_file || !format.is_single() {
+                                        ui.selectable_value(&mut self.create_format, format, format.label());
+                                    }
                                 }
                             });
                     });
@@ -653,7 +700,12 @@ impl RustyRarApp {
                         );
                     });
                     if self.create_format.supports_encryption() || rar {
-                        theme::row(ui, "Password", "Leave it empty for none", |ui| {
+                        let hint = if self.create_format == ArchiveFormat::SevenZ {
+                            "Hides the file names too"
+                        } else {
+                            "Leave it empty for none"
+                        };
+                        theme::row(ui, "Password", hint, |ui| {
                             ui.add(theme::input(&mut self.create_password).password(true).desired_width(170.0));
                         });
                     }
@@ -710,7 +762,13 @@ impl RustyRarApp {
         }
         let ext = self.create_format.extension();
         let (folder, stem) = archive_place(&self.create_inputs);
-        let default_name = format!("{stem}.{ext}");
+        let default_name = match &self.create_inputs[..] {
+            // Unpacking takes the last extension away and leaves the original name.
+            [one] if self.create_format.is_single() => {
+                format!("{}.{ext}", one.file_name().unwrap_or_default().to_string_lossy())
+            }
+            _ => format!("{stem}.{ext}"),
+        };
         let Some(output) = dialogs::save_archive_dialog(folder.as_deref(), &default_name, ext) else {
             return;
         };

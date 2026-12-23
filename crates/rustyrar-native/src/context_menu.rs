@@ -7,8 +7,9 @@ use crate::verbs::{COMMANDS, Command, SERVER, class_id};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 
-const EXTS: [&str; 9] = [
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".zst", ".tzst", ".001",
+const EXTS: [&str; 13] = [
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".zst", ".tzst", ".xz", ".txz", ".bz2", ".tbz2",
+    ".001",
 ];
 const APP: &str = r"Software\Classes\Applications\rustyrar-desktop.exe";
 const PROG_ID: &str = "RustyRAR.Archive";
@@ -186,19 +187,24 @@ fn registered_exe(root: &RegKey, key: &str) -> Option<PathBuf> {
 }
 
 /// A portable copy may have been moved: point its commands to where it is now. Commands of
-/// another copy that still exists stay as they are, except that this copy brings its own old
-/// ones up to date.
+/// another copy that still exists stay as they are. This copy brings its own up to date after an
+/// update that knows more commands or file types.
 pub fn repair() {
     let exe_of = |key: &str| registered_exe(&hkcu(), key);
     let gone = |key: &str| exe_of(key).is_some_and(|exe| !exe.exists());
     let old = exe_of(&format!(r"{}\command", OLD_COMPRESS[0]));
     let own = std::env::current_exe().ok();
-    if gone(&format!(r"{}\LocalServer32", class_key(&COMMANDS[0])))
+    let missing = |key: String| hkcu().open_subkey(key).is_err();
+    let outdated = |key: &str, news: String| exe_of(key).is_some_and(|exe| Some(&exe) == own.as_ref()) && missing(news);
+    let server = format!(r"{}\LocalServer32", class_key(&COMMANDS[0]));
+    let open = format!(r"Software\Classes\{PROG_ID}\shell\open\command");
+    if gone(&server)
+        || outdated(&server, format!(r"{}\{MENU}", archive_shell(".xz")))
         || old.is_some_and(|exe| !exe.exists() || Some(&exe) == own.as_ref())
     {
         let _ = set_menu(true);
     }
-    if gone(&format!(r"Software\Classes\{PROG_ID}\shell\open\command")) {
+    if gone(&open) || outdated(&open, r"Software\Classes\.xz\OpenWithProgids".to_owned()) {
         let _ = set_file_types(true);
     }
 }

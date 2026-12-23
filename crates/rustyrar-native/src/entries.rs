@@ -220,6 +220,17 @@ impl EntryView {
         self.selected_rows().next().filter(|_| self.selected.len() == 1)
     }
 
+    /// Show an archive again as it was left.
+    pub fn come_back(&mut self, listing: &Arc<ArchiveListing>, dir: String, entry: &str) {
+        self.listing = None;
+        self.refresh(listing, "");
+        self.look.dir = dir;
+        self.refresh(listing, "");
+        if let Some(row) = self.rows.iter().position(|r| r.path == entry) {
+            self.click(row, egui::Modifiers::NONE);
+        }
+    }
+
     /// The folder that is shown.
     pub fn dir(&self) -> &str {
         &self.look.dir
@@ -254,6 +265,8 @@ pub enum EditDialog {
 #[derive(Clone, Copy, PartialEq)]
 pub enum EntryAction {
     Open(OpenWith),
+    /// Show an archive in the archive, whatever its name says.
+    OpenInside,
     Info,
     ExtractSelected,
     Rename,
@@ -283,6 +296,7 @@ impl RustyRarApp {
             }
         };
         button(ui, (icon::ARROW_SQUARE_OUT, "Open", "Enter"), idle && count == 1, false, EntryAction::Open(OpenWith::Default));
+        button(ui, (icon::FILE_ZIP, "Open as Archive", "Ctrl+Enter"), idle && file, false, EntryAction::OpenInside);
         button(ui, (icon::APP_WINDOW, "Open With...", ""), idle && file, false, EntryAction::Open(OpenWith::Choose));
         button(ui, (icon::PENCIL_SIMPLE, "Edit in Text Editor", "F4"), idle && file, false, EntryAction::Open(OpenWith::Editor));
         theme::menu_separator(ui);
@@ -308,6 +322,9 @@ impl RustyRarApp {
                     return;
                 };
                 if !row.is_dir {
+                    if with == OpenWith::Default && detect_by_extension(Path::new(&row.name)).is_ok() {
+                        return self.entry_action(EntryAction::OpenInside);
+                    }
                     #[cfg(windows)]
                     if with == OpenWith::Default && shell::is_dangerous(&row.name) {
                         self.edit_dialog = Some(EditDialog::Run(row.path));
@@ -316,11 +333,20 @@ impl RustyRarApp {
                     self.start(Job::OpenEntry {
                         archive: listing.archive_path.clone(),
                         entry: row.path,
-                        with,
+                        with: Some(with),
                     });
                 } else if with == OpenWith::Default {
                     self.view.look.dir = row.path;
                     self.filter.clear();
+                }
+            }
+            EntryAction::OpenInside => {
+                if let Some(row) = self.view.single().filter(|r| !r.is_dir) {
+                    self.start(Job::OpenEntry {
+                        archive: listing.archive_path.clone(),
+                        entry: row.path.clone(),
+                        with: None,
+                    });
                 }
             }
             EntryAction::Info => self.show_info = !self.show_info,
@@ -330,7 +356,7 @@ impl RustyRarApp {
                         archive: listing.archive_path.clone(),
                         target: ExtractTarget::Custom(dir),
                         selected,
-                        overwrite: false,
+                        existing: OnExisting::Fail,
                         unlimited: false,
                     });
                 }
@@ -386,6 +412,8 @@ impl RustyRarApp {
         }
         if key(egui::Modifiers::ALT, egui::Key::Enter) {
             self.entry_action(EntryAction::Info);
+        } else if key(egui::Modifiers::COMMAND, egui::Key::Enter) {
+            self.entry_action(EntryAction::OpenInside);
         } else if key(egui::Modifiers::NONE, egui::Key::Enter) {
             self.entry_action(EntryAction::Open(OpenWith::Default));
         }
@@ -393,7 +421,7 @@ impl RustyRarApp {
             self.entry_action(EntryAction::Open(OpenWith::Editor));
         }
         if key(egui::Modifiers::NONE, egui::Key::Backspace) {
-            self.view.go_up();
+            self.go_up(false);
         }
     }
 
@@ -401,6 +429,11 @@ impl RustyRarApp {
         self.view.refresh(listing, &self.filter);
         if !busy && !self.window_open() {
             self.entry_keys(ui.ctx());
+            // A key can lead back to the outer archive, whose rows do not belong to this listing.
+            if !self.listing.as_ref().is_some_and(|l| Arc::ptr_eq(l, listing)) {
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         let modifiers = ui.input(|i| i.modifiers);
         let sense = if cfg!(windows) {
@@ -634,7 +667,7 @@ impl RustyRarApp {
                     self.start(Job::OpenEntry {
                         archive,
                         entry,
-                        with: OpenWith::Default,
+                        with: Some(OpenWith::Default),
                     });
                     return;
                 }
@@ -687,12 +720,12 @@ fn columns(row: &Row, entry: Option<&ArchiveEntry>) -> [String; 7] {
 }
 
 /// Name and value of everything worth knowing about the archive.
-fn archive_facts(l: &ArchiveListing, editable: bool) -> Vec<(&'static str, String)> {
+fn archive_facts(l: &ArchiveListing, file: String, editable: bool) -> Vec<(&'static str, String)> {
     let methods: BTreeSet<&str> = l.entries.iter().filter_map(|e| e.method.as_deref()).collect();
     let newest = l.entries.iter().filter_map(|e| e.modified.as_deref()).max();
     let parts = volume_paths(&l.archive_path).len();
     let mut facts = vec![
-        ("File", l.archive_path.display().to_string()),
+        ("File", file),
         ("Format", l.format_label.clone()),
         ("Contents", format!("{} files, {} folders", l.entry_count, l.folder_count)),
         ("Size", exact(l.archive_size)),
@@ -796,7 +829,14 @@ impl RustyRarApp {
                         if self.view.selected_count() > 0 {
                             facts(ui, "Selection", selection_facts(&self.view, &listing.entries));
                         }
-                        facts(ui, "Archive", archive_facts(listing, self.view.editable));
+                        let file = match self.outermost().filter(|_| !self.outer.is_empty()) {
+                            Some(outermost) => {
+                                let name = listing.archive_path.file_name().unwrap_or_default();
+                                format!("{} in {}", name.to_string_lossy(), outermost.display())
+                            }
+                            None => listing.archive_path.display().to_string(),
+                        };
+                        facts(ui, "Archive", archive_facts(listing, file, self.view.editable));
                     }
                     None => {
                         ui.label(theme::muted(ui, "Open an archive to see its details here."));

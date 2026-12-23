@@ -1610,6 +1610,9 @@ name = "lzma-rust2"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "malloc_buf"
@@ -2504,9 +2507,11 @@ name = "rustyrar-core"
 version = "0.4.0"
 dependencies = [
  "base64",
+ "bzip2",
  "chrono",
  "crc32fast",
  "flate2",
+ "lzma-rust2 0.27.0",
  "rayon",
  "serde",
  "sevenz-rust2",

@@ -1,7 +1,7 @@
 //! Safe file output: every file is written next to its destination and renamed into place only
 //! once it is complete, so a wrong password, damaged archive, or cancel never destroys data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -13,6 +13,8 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
+use crate::detect::tar_suffix;
+use crate::model::OnExisting;
 use crate::security::sanitize_extract_path;
 use crate::volumes::{any_part_exists, part_path};
 
@@ -65,10 +67,9 @@ fn unique_path_where(path: &Path, is_free: impl Fn(&Path) -> bool) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let lower = name.to_ascii_lowercase();
-    let split = [".tar.gz", ".tar.zst"]
-        .iter()
-        .find(|s| lower.ends_with(*s) && name.len() > s.len())
-        .map(|s| name.len() - s.len())
+    let split = tar_suffix(&lower)
+        .filter(|(s, _)| name.len() > s.len())
+        .map(|(s, _)| name.len() - s.len())
         .or_else(|| name.rfind('.').filter(|&i| i > 0))
         .unwrap_or(name.len());
     let (stem, ext) = name.split_at(split);
@@ -228,23 +229,35 @@ pub struct Target {
     replace: bool,
 }
 
+#[derive(Default)]
+struct Claims {
+    /// Where the entries of the archive go; `None` when they are skipped.
+    entries: HashMap<PathBuf, Option<PathBuf>>,
+    /// Every file of this extraction, in the form that the file system compares.
+    taken: HashSet<String>,
+}
+
 /// State shared by all files of one extraction.
 pub struct ExtractSession<'a> {
     dest: &'a Path,
-    overwrite: bool,
+    existing: OnExisting,
     zone: Option<String>,
-    claimed: Mutex<HashMap<String, PathBuf>>,
+    claims: Mutex<Claims>,
     warnings: Mutex<Vec<String>>,
 }
 
 impl<'a> ExtractSession<'a> {
-    pub fn new(archive: &Path, dest: &'a Path, overwrite: bool) -> Result<Self, RustyRarError> {
+    pub fn new(
+        archive: &Path,
+        dest: &'a Path,
+        existing: OnExisting,
+    ) -> Result<Self, RustyRarError> {
         fs::create_dir_all(dest)?;
         Ok(Self {
             dest,
-            overwrite,
+            existing,
             zone: read_zone(archive),
-            claimed: Mutex::default(),
+            claims: Mutex::default(),
             warnings: Mutex::default(),
         })
     }
@@ -261,55 +274,56 @@ impl<'a> ExtractSession<'a> {
         Ok(fs::create_dir_all(sanitize_extract_path(self.dest, raw)?)?)
     }
 
-    /// Resolve and reserve the destination of an entry. Two entries that differ only in letter
-    /// case are one file on Windows, so the later one gets a new name instead of replacing it.
-    pub fn claim(&self, raw: &str) -> Result<Target, RustyRarError> {
+    /// Resolve and reserve the destination of an entry; `None` when an existing file is kept
+    /// instead. Two entries that differ only in letter case are one file on Windows, so the
+    /// later one gets a new name instead of replacing it.
+    pub fn claim(&self, raw: &str) -> Result<Option<Target>, RustyRarError> {
         let path = sanitize_extract_path(self.dest, raw)?;
-        let mut claimed = self.claimed.lock().unwrap();
-        match claimed.get(&fold(&path)) {
-            // The same name twice: like other tools, the last entry wins.
-            Some(earlier) if *earlier == path => {
-                return Ok(Target {
-                    path,
-                    replace: true,
-                });
-            }
-            Some(earlier) => {
-                let renamed = unique_path_where(&path, |p| {
-                    !claimed.contains_key(&fold(p)) && fs::symlink_metadata(p).is_err()
-                });
-                self.warn(format!(
-                    "'{raw}' differs from '{}' only in letter case; extracted as '{}'",
-                    file_name(earlier),
-                    file_name(&renamed)
-                ));
-                claimed.insert(fold(&renamed), renamed.clone());
-                return Ok(Target {
-                    path: renamed,
-                    replace: false,
-                });
-            }
-            None => {}
+        let mut claims = self.claims.lock().unwrap();
+        // The same name twice: like other tools, the last entry wins.
+        if let Some(earlier) = claims.entries.get(&path) {
+            return Ok(earlier.clone().map(|path| Target {
+                path,
+                replace: true,
+            }));
         }
-        if !self.overwrite && path.exists() {
-            return Err(RustyRarError::AlreadyExists(path.display().to_string()));
+        let clash = claims.taken.contains(&fold(&path));
+        let free = |p: &Path| {
+            !claims.taken.contains(&fold(p)) && fs::symlink_metadata(p).is_err()
+        };
+        let mut target = Target {
+            path: path.clone(),
+            replace: false,
+        };
+        if clash {
+            target.path = unique_path_where(&path, free);
+            self.warn(format!(
+                "'{raw}' would replace another extracted file, because their names are the same on this system; extracted as '{}'",
+                file_name(&target.path)
+            ));
+        } else if path.exists() {
+            match self.existing {
+                OnExisting::Fail => {
+                    return Err(RustyRarError::AlreadyExists(path.display().to_string()));
+                }
+                OnExisting::Replace => target.replace = true,
+                OnExisting::KeepBoth => target.path = unique_path_where(&path, free),
+                OnExisting::Skip => {
+                    claims.entries.insert(path, None);
+                    return Ok(None);
+                }
+            }
         }
-        claimed.insert(fold(&path), path.clone());
-        Ok(Target {
-            path,
-            replace: self.overwrite,
-        })
+        claims.taken.insert(fold(&target.path));
+        claims.entries.insert(path, Some(target.path.clone()));
+        Ok(Some(target))
     }
 
     /// Path of a file this extraction already wrote (used to resolve hard links).
     pub fn extracted(&self, raw: &str) -> Option<PathBuf> {
         let path = sanitize_extract_path(self.dest, raw).ok()?;
-        self.claimed
-            .lock()
-            .unwrap()
-            .get(&fold(&path))
-            .filter(|p| p.is_file())
-            .cloned()
+        let claims = self.claims.lock().unwrap();
+        claims.entries.get(&path)?.clone().filter(|p| p.is_file())
     }
 
     pub fn create(&self, target: Target) -> Result<PendingFile, RustyRarError> {

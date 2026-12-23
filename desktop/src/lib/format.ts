@@ -61,6 +61,10 @@ export function stripArchiveExtension(fileName: string): string {
   for (const ext of [
     ".tar.gz",
     ".tar.zst",
+    ".tar.xz",
+    ".tar.bz2",
+    ".txz",
+    ".tbz2",
     ".tgz",
     ".tzst",
     ".zip",
@@ -69,6 +73,8 @@ export function stripArchiveExtension(fileName: string): string {
     ".tar",
     ".gz",
     ".zst",
+    ".xz",
+    ".bz2",
   ]) {
     if (lower.endsWith(ext) && fileName.length > ext.length) {
       return fileName.slice(0, fileName.length - ext.length);

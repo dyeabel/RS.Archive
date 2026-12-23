@@ -7,7 +7,7 @@ mod updater;
 use context_menu::ContextMenuStatus;
 use updater::UpdateInfo;
 use rustyrar_core::{
-    ArchiveListing, CancelToken, CreateOptions, ExtractOptions, ExtractTarget, OperationSummary,
+    ArchiveListing, CancelToken, CreateOptions, ExtractOptions, ExtractTarget, OnExisting, OperationSummary,
     PreviewContent, ProgressEvent, ProgressTracker, RustyRarError, TestSummary, create_archive,
     extract_archive, list_archive, preview_entry, test_archive,
 };
@@ -370,7 +370,7 @@ async fn prepare_drag_out_cmd(
             target: ExtractTarget::Custom(staging.path().to_path_buf()),
             password,
             selected_entries: entries.clone(),
-            overwrite: true,
+            existing: OnExisting::Replace,
             max_output_bytes: None,
         };
         let tracker = ProgressTracker::noop("drag-extract");

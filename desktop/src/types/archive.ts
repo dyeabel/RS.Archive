@@ -5,8 +5,12 @@ export type ArchiveFormat =
   | "tar"
   | "tar_gz"
   | "tar_zst"
+  | "tar_xz"
+  | "tar_bz2"
   | "gz"
-  | "zst";
+  | "zst"
+  | "xz"
+  | "bz2";
 
 export type CompressionLevel = "store" | "fast" | "normal" | "maximum";
 
@@ -50,7 +54,7 @@ export interface ExtractOptions {
   target: ExtractTarget;
   password: string | null;
   selectedEntries: string[];
-  overwrite: boolean;
+  existing: "fail" | "replace" | "skip" | "keep_both";
 }
 
 export interface CreateOptions {

@@ -7,7 +7,6 @@ use std::time::SystemTime;
 
 use crate::RustyRarError;
 use crate::formats::collect_input_items;
-use crate::model::ArchiveFormat;
 use crate::ops::{list_archive, test_archive};
 use crate::progress::{CancelToken, ProgressTracker};
 
@@ -96,7 +95,7 @@ impl Sources {
 
         let stored: HashMap<&str, (bool, u64)> = match listing.format {
             // These hold one stream without its real name and size.
-            ArchiveFormat::Gz | ArchiveFormat::Zst => all()
+            f if f.is_single() => all()
                 .filter(|_| count == 1)
                 .map(|f| (f.archive_path.as_str(), (false, tested.bytes_verified)))
                 .collect(),

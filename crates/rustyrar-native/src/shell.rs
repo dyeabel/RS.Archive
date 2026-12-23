@@ -1,7 +1,7 @@
 //! Dragging files out of an archive and moving files to the Recycle Bin, with the Windows shell.
 
 use rustyrar_core::{
-    CancelToken, ExtractOptions, ExtractTarget, ProgressTracker, RustyRarError, extract_archive,
+    CancelToken, ExtractOptions, ExtractTarget, OnExisting, ProgressTracker, RustyRarError, extract_archive,
     sanitize_extract_path,
 };
 use crate::TEMP_PREFIX;
@@ -213,7 +213,7 @@ fn drag_objects(
         target: ExtractTarget::Custom(temp.to_path_buf()),
         password,
         selected_entries: selected.to_vec(),
-        overwrite: false,
+        existing: OnExisting::Fail,
         max_output_bytes: None,
     };
     let source = SourceHandle(std::rc::Rc::new(SourceState {

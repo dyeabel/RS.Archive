@@ -16,7 +16,7 @@ pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
 pub use edit::{ArchiveEdit, EditOptions, edit_archive, supports_edit};
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, CreateOptions, ExtractOptions,
-    ExtractTarget, OperationSummary, PreviewContent, TestSummary,
+    ExtractTarget, OnExisting, OperationSummary, PreviewContent, TestSummary,
 };
 pub use ops::{
     create_archive, extract_archive, list_archive, preview_entry, resolve_extract_destination,

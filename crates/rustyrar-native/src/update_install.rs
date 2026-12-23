@@ -4,7 +4,7 @@
 //! fails, the old files go back. The `data` folder and unknown files are never touched.
 
 use crate::updater::{self, Package};
-use rustyrar_core::{CancelToken, ExtractOptions, ExtractTarget, ProgressTracker, extract_archive};
+use rustyrar_core::{CancelToken, ExtractOptions, ExtractTarget, OnExisting, ProgressTracker, extract_archive};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
@@ -77,7 +77,7 @@ pub fn stage(
             target: ExtractTarget::Custom(new.clone()),
             password: None,
             selected_entries: Vec::new(),
-            overwrite: false,
+            existing: OnExisting::Fail,
             max_output_bytes: None,
         };
         extract_archive(

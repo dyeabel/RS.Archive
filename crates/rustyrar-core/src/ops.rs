@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use crate::RustyRarError;
 use crate::detect::{archive_folder_stem, detect_format};
 use crate::formats::{archive_size, matches_selection};
-use crate::formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
+use crate::formats::{rar_fmt, sevenz_fmt, stream_fmt, tar_fmt, zip_fmt};
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OperationSummary,
-    PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OnExisting,
+    OperationSummary, PreviewContent, TestSummary,
 };
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::sanitize_extract_path;
@@ -95,7 +95,7 @@ fn volume_set_size(path: &Path) -> u64 {
 /// Report an existing file before anything is written, not halfway through the archive.
 fn check_no_conflicts(opts: &ExtractOptions, dest: &Path) -> Result<(), RustyRarError> {
     let occupied = std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_some());
-    if opts.overwrite || !occupied {
+    if opts.existing != OnExisting::Fail || !occupied {
         return Ok(());
     }
     let pw = opts.password.as_deref().filter(|s| !s.is_empty());
@@ -124,11 +124,8 @@ pub fn list_archive(
             ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password),
             ArchiveFormat::SevenZ => sevenz_fmt::list_7z(archive_path, password),
             ArchiveFormat::Rar => rar_fmt::list_rar(archive_path, password),
-            ArchiveFormat::Tar
-            | ArchiveFormat::TarGz
-            | ArchiveFormat::TarZst
-            | ArchiveFormat::Gz => tar_fmt::list_tar(archive_path, format),
-            ArchiveFormat::Zst => zstd_fmt::list_zst(archive_path),
+            f if f.is_tar() => tar_fmt::list_tar(archive_path, format),
+            _ => stream_fmt::list_single(archive_path, format),
         }
     })
 }
@@ -171,7 +168,7 @@ pub fn extract_archive(
                 &dest_dir,
                 pw,
                 &opts.selected_entries,
-                opts.overwrite,
+                opts.existing,
                 threads,
                 tracker,
                 cancel,
@@ -181,7 +178,7 @@ pub fn extract_archive(
                 &dest_dir,
                 pw,
                 &opts.selected_entries,
-                opts.overwrite,
+                opts.existing,
                 tracker,
                 cancel,
             ),
@@ -190,26 +187,24 @@ pub fn extract_archive(
                 &dest_dir,
                 pw,
                 &opts.selected_entries,
-                opts.overwrite,
+                opts.existing,
                 tracker,
                 cancel,
             ),
-            ArchiveFormat::Tar
-            | ArchiveFormat::TarGz
-            | ArchiveFormat::TarZst
-            | ArchiveFormat::Gz => tar_fmt::extract_tar(
+            f if f.is_tar() => tar_fmt::extract_tar(
                 &opts.archive_path,
                 &dest_dir,
                 format,
                 &opts.selected_entries,
-                opts.overwrite,
+                opts.existing,
                 tracker,
                 cancel,
             ),
-            ArchiveFormat::Zst => zstd_fmt::extract_zst(
+            _ => stream_fmt::extract_single(
                 &opts.archive_path,
                 &dest_dir,
-                opts.overwrite,
+                format,
+                opts.existing,
                 tracker,
                 cancel,
             ),
@@ -217,7 +212,7 @@ pub fn extract_archive(
     })
 }
 
-/// Create an archive (`.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.zst`, `.gz`, `.zst`) with optional
+/// Create an archive (ZIP, 7z, TAR, a compressed TAR, or one compressed file) with optional
 /// compression levels, multi-threading, and AES-256 encryption (`.zip` / `.7z`).
 pub fn create_archive(
     opts: &CreateOptions,
@@ -262,19 +257,10 @@ pub fn create_archive(
                 tracker,
                 cancel,
             ),
-            ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::Gz => {
-                tar_fmt::create_tar_or_gz(
-                    &opts.inputs,
-                    &opts.output_path,
-                    opts.overwrite,
-                    opts.part_size,
-                    opts.format,
-                    opts.level,
-                    tracker,
-                    cancel,
-                )
-            }
-            ArchiveFormat::Zst | ArchiveFormat::TarZst => zstd_fmt::create_zst(
+            ArchiveFormat::Rar => Err(RustyRarError::UnsupportedFormat(
+                "creating RAR archives is not supported".to_owned(),
+            )),
+            _ => stream_fmt::create(
                 &opts.inputs,
                 &opts.output_path,
                 opts.overwrite,
@@ -285,9 +271,6 @@ pub fn create_archive(
                 tracker,
                 cancel,
             ),
-            ArchiveFormat::Rar => Err(RustyRarError::UnsupportedFormat(
-                "creating RAR archives is not supported".to_owned(),
-            )),
         }
     })
 }
@@ -306,11 +289,8 @@ pub fn test_archive(
             ArchiveFormat::Zip => zip_fmt::test_zip(archive_path, pw, tracker, cancel),
             ArchiveFormat::SevenZ => sevenz_fmt::test_7z(archive_path, pw, tracker, cancel),
             ArchiveFormat::Rar => rar_fmt::test_rar(archive_path, pw, tracker, cancel),
-            ArchiveFormat::Tar
-            | ArchiveFormat::TarGz
-            | ArchiveFormat::TarZst
-            | ArchiveFormat::Gz => tar_fmt::test_tar(archive_path, format, tracker, cancel),
-            ArchiveFormat::Zst => zstd_fmt::test_zst(archive_path, tracker, cancel),
+            f if f.is_tar() => tar_fmt::test_tar(archive_path, format, tracker, cancel),
+            _ => stream_fmt::test_single(archive_path, format, tracker, cancel),
         }
     })
 }
@@ -328,11 +308,8 @@ pub fn preview_entry(
             ArchiveFormat::Zip => zip_fmt::preview_zip(archive_path, entry_path, pw),
             ArchiveFormat::SevenZ => sevenz_fmt::preview_7z(archive_path, entry_path, pw),
             ArchiveFormat::Rar => rar_fmt::preview_rar(archive_path, entry_path, pw),
-            ArchiveFormat::Tar
-            | ArchiveFormat::TarGz
-            | ArchiveFormat::TarZst
-            | ArchiveFormat::Gz => tar_fmt::preview_tar_or_gz(archive_path, format, entry_path),
-            ArchiveFormat::Zst => zstd_fmt::preview_zst(archive_path, entry_path),
+            f if f.is_tar() => tar_fmt::preview_tar(archive_path, format, entry_path),
+            _ => stream_fmt::preview_single(archive_path, format, entry_path),
         }
     })
 }

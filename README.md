@@ -59,6 +59,8 @@ Select files, folders, or archives in Windows Explorer, right-click them, and us
 - **Checked after packing.** New archives are read back and compared with the files. If you want, the originals then go to the Recycle Bin, and only those that are safely in the archive.
 - **Several archives at once.** Drop them on the window: each is extracted into a new folder, and failed ones can be tried again.
 - **Open and edit files in the archive.** Double click opens a file in its usual program, **Open With...** in any other, and **F4** in the text editor from the settings. When you save the file there, RustyRAR offers to put it back into the archive.
+- **Archives in archives.** An archive inside another one opens in the same window, however deep, and what you change in it can go back into the outer one. **Open as Archive** does the same with files such as `.docx` or `.jar`.
+- **Nothing gets overwritten unasked.** When extracted files already exist, replace them, skip them, or keep both.
 - **Folders, sorting, and details.** Walk through the folders of an archive or switch to a flat view, sort by any column, and see everything about the archive and the selection in the **Info** pane.
 - **Checksums.** CRC-32 and SHA-256 of any files, from the Tools menu or from Explorer.
 - **Supported archives only.** The disk browser hides unrelated files (images, videos, etc.) so folders stay focused on archives you can open and extract.
@@ -77,8 +79,9 @@ Select files, folders, or archives in Windows Explorer, right-click them, and us
 | `.tar` | Yes | Yes | Yes | Yes | - |
 | `.tar.gz` / `.tgz` | Yes | Yes | Yes | Yes | - |
 | `.tar.zst` / `.tzst` | Yes | Yes | Yes | Yes | - |
-| `.gz` | Yes | Yes | Yes | - | - |
-| `.zst` | Yes | Yes | Yes | - | - |
+| `.tar.xz` / `.txz` | Yes | Yes | Yes | Yes | - |
+| `.tar.bz2` / `.tbz2` | Yes | Yes | Yes | Yes | - |
+| `.gz`, `.xz`, `.bz2`, `.zst` (one file) | Yes | Yes | Yes | - | - |
 
 <sub>*RAR creation uses a proprietary format; use `.7z` or `.zip` when creating archives.</sub>
 
@@ -94,6 +97,7 @@ rustyrar.exe list bundle.zip
 rustyrar.exe create backup.zip .\folder --level maximum --password "secret"
 rustyrar.exe extract bundle.7z --to-folder
 rustyrar.exe extract bundle.rar --here
+rustyrar.exe extract bundle.zip --here --keep-both
 rustyrar.exe test bundle.zip
 rustyrar.exe create backup.7z .\folder --volume-size 25M --verify
 rustyrar.exe add bundle.zip .\notes.txt --folder docs

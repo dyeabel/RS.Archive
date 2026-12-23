@@ -6,6 +6,7 @@ mod context_menu;
 mod dialogs;
 mod entries;
 mod hash;
+mod nested;
 mod opened;
 #[cfg(windows)]
 mod shell;
@@ -26,7 +27,7 @@ use rustyrar_core::{
     create_archive, detect_by_extension, detect_format, edit_archive, extract_archive, list_archive,
     test_archive, ArchiveEdit, ArchiveEntry, ArchiveFormat, ArchiveListing, CancelToken,
     CompressionLevel, CreateOptions, EditOptions, ExtractOptions, ExtractTarget, InputState,
-    OperationSummary, ProgressTracker, RustyRarError, Sources, TestSummary, unique_path,
+    OnExisting, OperationSummary, ProgressTracker, RustyRarError, Sources, TestSummary, unique_path,
 };
 use entries::EntryAction;
 use opened::OpenWith;
@@ -115,7 +116,7 @@ fn command(name: &str, paths: Vec<PathBuf>) -> Option<LaunchMode> {
             archive,
             target: target.clone(),
             selected: Vec::new(),
-            overwrite: false,
+            existing: OnExisting::Fail,
             unlimited: false,
         };
         // Parts of one split archive are a single archive.
@@ -177,7 +178,7 @@ fn parse_launch_mode(args: Vec<std::ffi::OsString>) -> LaunchMode {
 }
 
 /// One background operation. Kept after it ends, so that it can be repeated with a password
-/// or with permission to overwrite.
+/// or with an answer about files that already exist.
 #[derive(Clone)]
 enum Job {
     Open(PathBuf),
@@ -186,7 +187,7 @@ enum Job {
         target: ExtractTarget,
         /// Entries to extract; all of them when empty.
         selected: Vec<String>,
-        overwrite: bool,
+        existing: OnExisting,
         unlimited: bool,
     },
     Edit {
@@ -212,11 +213,11 @@ enum Job {
         remove_originals: bool,
     },
     Test(PathBuf),
-    /// Unpack one file and open it in a program.
+    /// Unpack one file and open it in a program, or as an archive in this window.
     OpenEntry {
         archive: PathBuf,
         entry: String,
-        with: OpenWith,
+        with: Option<OpenWith>,
     },
     Hash(Vec<PathBuf>),
 }
@@ -324,7 +325,7 @@ impl Job {
                 archive,
                 target,
                 selected,
-                overwrite,
+                existing,
                 unlimited,
             } => {
                 let opts = ExtractOptions {
@@ -332,7 +333,7 @@ impl Job {
                     target,
                     password: archive_password,
                     selected_entries: selected,
-                    overwrite,
+                    existing,
                     max_output_bytes: unlimited.then_some(u64::MAX),
                 };
                 extract_archive(&opts, 0, tracker, cancel).map(JobOutput::Extracted)
@@ -589,6 +590,11 @@ struct RustyRarApp {
     show_info: bool,
     hashes: Option<Vec<hash::HashRow>>,
 
+    /// The archives that the one on the screen is in, the outermost first.
+    outer: Vec<nested::Outer>,
+    /// An inner archive that is being opened.
+    entering: Option<(nested::Outer, opened::OpenedFile)>,
+
     // Files that are open in other programs
     opened: Vec<opened::OpenedFile>,
     looked: Option<std::time::Instant>,
@@ -673,6 +679,8 @@ impl RustyRarApp {
             batch: None,
             show_info: false,
             hashes: None,
+            outer: Vec::new(),
+            entering: None,
             opened: Vec::new(),
             looked: None,
             saving: None,
@@ -804,11 +812,12 @@ impl RustyRarApp {
     }
 
     fn start_extract(&mut self, archive: PathBuf, target: ExtractTarget) {
+        let target = self.outside(&archive, target);
         self.start(Job::Extract {
             archive,
             target,
             selected: Vec::new(),
-            overwrite: false,
+            existing: OnExisting::Fail,
             unlimited: false,
         });
     }
@@ -1034,9 +1043,9 @@ impl RustyRarApp {
             return;
         }
         let open: Vec<_> = self
-            .listing
+            .outermost()
             .iter()
-            .map(|l| l.archive_path.clone().into_os_string())
+            .map(|path| path.as_os_str().to_owned())
             .collect();
         match staged.restart(&open) {
             Ok(()) => {
@@ -1079,14 +1088,16 @@ impl RustyRarApp {
                     listing.archive_path.file_name().unwrap_or_default().to_string_lossy(),
                     listing.entry_count
                 ));
-                self.listing = Some(Arc::new(listing));
+                self.show_listing(listing);
             }
             JobOutput::Extracted(sum) => {
+                let skipped = matches!(self.last_job, Some(Job::Extract { existing: OnExisting::Skip, .. }));
                 self.toast = Some(format!(
-                    "Extracted {} files ({}) in {:.2}s",
+                    "Extracted {} files ({}) in {:.2}s{}",
                     sum.files_processed,
                     fmt_bytes(sum.bytes_processed),
-                    sum.elapsed_ms as f64 / 1000.0
+                    sum.elapsed_ms as f64 / 1000.0,
+                    if skipped { "; existing files were left alone" } else { "" }
                 ));
                 self.warnings.extend(sum.warnings);
             }
@@ -1127,9 +1138,7 @@ impl RustyRarApp {
                 self.warnings.extend(sum.warnings);
                 self.saved_back(Ok(()));
                 // A file may go back to an archive that is no longer shown.
-                if self.listing.as_ref().is_some_and(|l| l.archive_path == listing.archive_path) {
-                    self.listing = Some(Arc::new(listing));
-                }
+                self.refresh_listing(listing);
             }
             JobOutput::Hashed(rows) => {
                 self.toast = Some("Checksums are ready".to_owned());
@@ -1138,6 +1147,9 @@ impl RustyRarApp {
             JobOutput::Unpacked(unpacked) => {
                 let Some(Job::OpenEntry { archive, entry, with }) = self.last_job.clone() else {
                     return;
+                };
+                let Some(with) = with else {
+                    return self.enter(entry, unpacked);
                 };
                 let (editor, shared) = (self.text_editor.clone(), self.shared.clone());
                 opened::launch(unpacked.file.clone(), with, editor, shared, self.ctx.clone());
@@ -1184,6 +1196,7 @@ impl RustyRarApp {
                 self.job_ended(Err(e.to_string()));
             }
             e => {
+                self.abandon_entering();
                 self.saved_back(Err(e.to_string()));
                 self.last_error = Some(e.to_string());
             }
@@ -1265,7 +1278,7 @@ fn main() -> eframe::Result<()> {
         .with_title(APP_TITLE)
         .with_app_id("dev.rustyrar.app")
         .with_inner_size(if is_quick {
-            [if wide { 700.0 } else { 480.0 }, if wide { 360.0 } else { 230.0 }]
+            [if wide { 700.0 } else { 480.0 }, if wide { 360.0 } else { 250.0 }]
         } else {
             [1040.0, 680.0]
         })

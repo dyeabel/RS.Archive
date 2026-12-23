@@ -38,7 +38,7 @@
     ],
     "fileAssociations": [
       {
-        "ext": ["zip", "rar", "7z", "tar", "gz", "tgz", "zst"],
+        "ext": ["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "xz", "txz", "bz2", "tbz2"],
         "name": "Archive",
         "role": "Editor"
       }

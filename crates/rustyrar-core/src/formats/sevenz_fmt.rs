@@ -13,7 +13,7 @@ use crate::formats::{
     InputItem, build_listing, collect_input_items, make_entry, matches_selection,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, OnExisting, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::output::{ExtractSession, PendingArchive, format_time, windows_time};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
@@ -325,7 +325,7 @@ pub fn extract_7z(
     dest_dir: &Path,
     password: Option<&str>,
     selected: &[String],
-    overwrite: bool,
+    existing: OnExisting,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -333,7 +333,7 @@ pub fn extract_7z(
     let pw = password.map(Password::from).unwrap_or_else(Password::empty);
     let mut reader = ArchiveReader::new(BufReader::new(ArchiveFile::open(archive_path)?), pw)
         .map_err(|e| map_7z_error(e, password.is_some()))?;
-    let session = ExtractSession::new(archive_path, dest_dir, overwrite)?;
+    let session = ExtractSession::new(archive_path, dest_dir, existing)?;
 
     let wanted = |f: &&SevenZEntry| {
         !f.is_directory()
@@ -360,7 +360,10 @@ pub fn extract_7z(
             if entry.is_directory() {
                 return session.create_dir(entry.name());
             }
-            let mut out = session.create(session.claim(entry.name())?)?;
+            let Some(target) = session.claim(entry.name())? else {
+                return Ok(());
+            };
+            let mut out = session.create(target)?;
             // Reading to the end is what verifies the checksum, so commit only after it.
             io::copy(r, &mut TrackedWriter::new(&mut out, tracker, cancel)).map_err(|e| match e
                 .raw_os_error()

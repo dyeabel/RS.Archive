@@ -25,6 +25,9 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 tar = "0.4"
 sevenz-rust2 = { version = "0.30", features = ["compress", "aes256"] }
 zstd = { version = "0.14", features = ["zstdmt"] }
+# The versions that zip and sevenz-rust2 already bring along.
+bzip2 = "0.6"
+lzma-rust2 = "0.27"
 unrar = "0.5.8"
 clap = { version = "4.5", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }

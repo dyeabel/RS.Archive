@@ -2,7 +2,7 @@
 
 use rustyrar_core::{
     ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
-    ExtractOptions, ExtractTarget, InputState, OperationSummary, ProgressTracker, RustyRarError, Sources,
+    ExtractOptions, ExtractTarget, OnExisting, InputState, OperationSummary, ProgressTracker, RustyRarError, Sources,
     create_archive, edit_archive, extract_archive, first_volume, list_archive, test_archive,
 };
 use std::collections::BTreeMap;
@@ -11,10 +11,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-const FORMATS: [(ArchiveFormat, &str); 5] = [
+const FORMATS: [(ArchiveFormat, &str); 7] = [
     (ArchiveFormat::Zip, "zip"),
     (ArchiveFormat::SevenZ, "7z"),
     (ArchiveFormat::Tar, "tar"),
+    (ArchiveFormat::TarXz, "tar.xz"),
+    (ArchiveFormat::TarBz2, "tar.bz2"),
     (ArchiveFormat::TarGz, "tar.gz"),
     (ArchiveFormat::TarZst, "tar.zst"),
 ];
@@ -26,7 +28,8 @@ fn noise(len: usize) -> Vec<u8> {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            x as u8
+            // The plain low byte has a pattern that BZip2 finds.
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
         })
         .collect()
 }
@@ -97,7 +100,7 @@ fn contents(archive: &Path, password: Option<&str>) -> BTreeMap<String, Vec<u8>>
         target: ExtractTarget::Custom(out.path().to_path_buf()),
         password: password.map(str::to_owned),
         selected_entries: vec![],
-        overwrite: false,
+        existing: OnExisting::Fail,
         max_output_bytes: None,
     };
     extract_archive(&opts, 2, &ProgressTracker::noop("t"), &CancelToken::new()).unwrap();
@@ -254,6 +257,8 @@ fn damaged_archives_are_not_rewritten() {
     for (format, ext) in [
         (ArchiveFormat::TarGz, "tar.gz"),
         (ArchiveFormat::TarZst, "tar.zst"),
+        (ArchiveFormat::TarXz, "tar.xz"),
+        (ArchiveFormat::TarBz2, "tar.bz2"),
     ] {
         let tmp = TempDir::new().unwrap();
         write(
@@ -478,7 +483,9 @@ fn split_archives_round_trip() {
         assert!(!target.exists());
         assert_eq!(fs::metadata(&first).unwrap().len(), PART);
         let last = tmp.path().join(format!("x.{ext}.008"));
-        assert!(last.is_file() && fs::metadata(&last).unwrap().len() <= PART);
+        let parts = fs::read_dir(tmp.path()).unwrap().count() - 1;
+        assert_eq!(parts, 8, "{ext}");
+        assert!(fs::metadata(&last).unwrap().len() <= PART);
 
         // Any part opens the whole archive.
         let third = tmp.path().join(format!("x.{ext}.003"));

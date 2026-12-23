@@ -145,7 +145,7 @@ pub fn apply(ctx: &Context, dark: bool) {
         s.interact_size.y = 30.0;
         s.icon_width = 18.0;
         s.combo_width = 150.0;
-        s.combo_height = 320.0;
+        s.combo_height = 400.0;
         s.menu_width = 250.0;
         // The bar goes next to the content, not over it.
         s.scroll.floating_allocated_width = 12.0;
@@ -534,7 +534,7 @@ pub fn file_icon(name: &str, is_dir: bool, dark: bool) -> (&'static str, Color32
     let purple = color((184, 146, 248), (122, 76, 206));
     let gray = color((158, 161, 174), (112, 116, 130));
     match &*ext {
-        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "zst" | "tzst" | "xz" | "bz2" | "jar" => {
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "zst" | "tzst" | "xz" | "txz" | "bz2" | "tbz2" | "jar" => {
             (icon::FILE_ZIP, color((249, 146, 82), (205, 88, 24)))
         }
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff" => {

@@ -48,8 +48,7 @@ pub struct EditOptions {
 
 /// RAR can only be written by WinRAR; .gz and .zst hold one nameless stream.
 pub fn supports_edit(format: ArchiveFormat) -> bool {
-    use ArchiveFormat::{SevenZ, Tar, TarGz, TarZst, Zip};
-    matches!(format, Zip | SevenZ | Tar | TarGz | TarZst)
+    matches!(format, ArchiveFormat::Zip | ArchiveFormat::SevenZ) || format.is_tar()
 }
 
 pub(crate) enum Mapped {

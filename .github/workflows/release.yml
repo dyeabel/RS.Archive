@@ -89,7 +89,8 @@ jobs:
       - name: Checksums
         run: |
           $sums = Get-ChildItem out | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
-          $sums | Set-Content out/SHA256SUMS.txt
+          # Unix line ends, or `sha256sum -c` looks for files with a carriage return in the name.
+          ($sums -join "`n") + "`n" | Set-Content -NoNewline out/SHA256SUMS.txt
           $sums
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
