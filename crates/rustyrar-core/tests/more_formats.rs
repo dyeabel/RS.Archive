@@ -25,6 +25,8 @@ fn pack(
         threads: 4,
         overwrite: false,
         part_size: None,
+        dictionary: None,
+        solid: false,
     };
     create_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new())
 }
@@ -41,6 +43,7 @@ fn unpack(
         selected_entries: vec![],
         existing,
         max_output_bytes: None,
+        names: Default::default(),
     };
     extract_archive(&opts, 2, &ProgressTracker::noop("t"), &CancelToken::new())
 }
@@ -246,6 +249,8 @@ fn a_password_hides_the_names_in_7z() {
         threads: 1,
         overwrite: false,
         part_size: None,
+        dictionary: None,
+        solid: false,
     };
     create_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new()).unwrap();
     assert!(matches!(

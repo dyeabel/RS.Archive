@@ -32,6 +32,8 @@ fn create_opts(input: &Path, output: &Path, format: ArchiveFormat) -> CreateOpti
         threads: 2,
         overwrite: false,
         part_size: None,
+        dictionary: None,
+        solid: false,
     }
 }
 
@@ -47,6 +49,7 @@ fn extract_opts(archive: &Path, dest: &Path) -> ExtractOptions {
         selected_entries: vec![],
         existing: OnExisting::Fail,
         max_output_bytes: None,
+        names: Default::default(),
     }
 }
 

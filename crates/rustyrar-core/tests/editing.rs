@@ -1,7 +1,7 @@
 //! Changing archives, splitting them into parts, and checking new ones.
 
 use rustyrar_core::{
-    ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
+    AddMode, ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
     ExtractOptions, ExtractTarget, OnExisting, InputState, OperationSummary, ProgressTracker, RustyRarError, Sources,
     create_archive, edit_archive, extract_archive, first_volume, list_archive, test_archive,
 };
@@ -52,6 +52,8 @@ fn options(inputs: &[PathBuf], output: &Path, format: ArchiveFormat) -> CreateOp
         threads: 2,
         overwrite: false,
         part_size: None,
+        dictionary: None,
+        solid: false,
     }
 }
 
@@ -68,6 +70,7 @@ fn edit(
         archive_path: archive.to_path_buf(),
         password: password.map(str::to_owned),
         edit,
+        names: Default::default(),
     };
     edit_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new())
 }
@@ -77,7 +80,7 @@ fn add(inputs: &[PathBuf], folder: &str, overwrite: bool) -> ArchiveEdit {
         inputs: inputs.to_vec(),
         folder: folder.to_owned(),
         level: CompressionLevel::Normal,
-        overwrite,
+        mode: if overwrite { AddMode::Replace } else { AddMode::Fail },
     }
 }
 
@@ -102,6 +105,7 @@ fn contents(archive: &Path, password: Option<&str>) -> BTreeMap<String, Vec<u8>>
         selected_entries: vec![],
         existing: OnExisting::Fail,
         max_output_bytes: None,
+        names: Default::default(),
     };
     extract_archive(&opts, 2, &ProgressTracker::noop("t"), &CancelToken::new()).unwrap();
     let mut all = BTreeMap::new();
@@ -244,6 +248,7 @@ fn refused_edits_leave_the_archive_alone() {
             archive_path: archive.clone(),
             password: None,
             edit: delete(&["d"]),
+            names: Default::default(),
         };
         let res = edit_archive(&opts, &ProgressTracker::noop("t"), &cancel);
         assert!(matches!(res, Err(RustyRarError::Cancelled)));

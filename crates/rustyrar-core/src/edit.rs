@@ -2,8 +2,11 @@
 //! then put in its place, so a failure or a cancel leaves the original as it was.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
+
+use chrono::NaiveDateTime;
 
 use crate::RustyRarError;
 use crate::detect::detect_format;
@@ -11,21 +14,36 @@ use crate::formats::{
     InputItem, collect_input_items, matches_selection, sevenz_fmt, tar_fmt, zip_fmt,
 };
 use crate::model::{ArchiveEntry, ArchiveFormat, CompressionLevel, OperationSummary};
-use crate::ops::{guarded_job, list_archive};
-use crate::output::{PendingArchive, copy_zone};
+use crate::ops::{guarded_job, list_archive_with};
+use crate::names::NameEncoding;
+use crate::output::{PendingArchive, copy_zone, format_time, modified_of};
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
 use crate::volumes::volume_paths;
 
+/// What adding does with files that are in the archive already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddMode {
+    /// Fail with `AlreadyExists` when something would be replaced.
+    #[default]
+    Fail,
+    Replace,
+    /// Add new files, and replace those that have changed on the disk.
+    Update,
+    /// Only replace those that have changed.
+    Freshen,
+    /// Like `Update`; also remove what is no longer in the added folders on the disk.
+    Sync,
+}
+
 #[derive(Debug, Clone)]
 pub enum ArchiveEdit {
-    /// Add files and folders into `folder` ("" is the top level). Fails with `AlreadyExists`
-    /// when that would replace something, unless `overwrite` is set.
+    /// Add files and folders into `folder` ("" is the top level).
     Add {
         inputs: Vec<PathBuf>,
         folder: String,
         level: CompressionLevel,
-        overwrite: bool,
+        mode: AddMode,
     },
     /// Remove these entries, folders with everything in them.
     Delete(Vec<String>),
@@ -43,6 +61,8 @@ pub enum ArchiveEdit {
 pub struct EditOptions {
     pub archive_path: PathBuf,
     pub password: Option<String>,
+    /// The character set of the names in an old ZIP archive.
+    pub names: NameEncoding,
     pub edit: ArchiveEdit,
 }
 
@@ -138,13 +158,18 @@ fn plan(
             inputs,
             folder,
             level,
-            overwrite,
+            mode,
         } => {
             plan.level = *level;
             let folder = normalize_archive_entry_path(folder)?;
             let input = collect_input_items(inputs, &opts.archive_path)?;
             warnings.extend(input.warnings);
             let mut replaced = HashSet::new();
+            let stored: HashMap<String, &ArchiveEntry> = entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| (fold(&e.path), e))
+                .collect();
             for mut item in input.items {
                 if !folder.is_empty() {
                     item.archive_path = format!("{folder}/{}", item.archive_path);
@@ -159,23 +184,32 @@ fn plan(
                 }
                 match occupied.get(&fold(&item.archive_path)) {
                     Some(true) if item.is_dir => continue,
-                    Some(false) if !item.is_dir && *overwrite => {
-                        replaced.insert(fold(&item.archive_path));
-                    }
-                    Some(false) if !item.is_dir => {
+                    Some(false) if !item.is_dir && *mode == AddMode::Fail => {
                         return Err(RustyRarError::AlreadyExists(item.archive_path));
                     }
+                    Some(false) if !item.is_dir => {
+                        let old = stored.get(&fold(&item.archive_path));
+                        let both_ways = *mode == AddMode::Sync;
+                        if *mode != AddMode::Replace
+                            && old.is_some_and(|old| !has_changed(old, &item, both_ways))
+                        {
+                            continue;
+                        }
+                        replaced.insert(fold(&item.archive_path));
+                    }
                     Some(_) => return Err(kind_conflict(&item.archive_path)),
+                    None if *mode == AddMode::Freshen => continue,
                     None => {}
                 }
                 plan.added.push(item);
             }
-            if plan.added.is_empty() {
+            if plan.added.is_empty() && matches!(mode, AddMode::Fail | AddMode::Replace) {
                 return Err(RustyRarError::InvalidInput("nothing to add".to_owned()));
             }
+            let gone = |path: &str| *mode == AddMode::Sync && is_gone(path, &folder, inputs);
             plan.dropped = entries
                 .iter()
-                .filter(|e| replaced.contains(&fold(&e.path)))
+                .filter(|e| replaced.contains(&fold(&e.path)) || gone(&e.path))
                 .map(|e| e.path.clone())
                 .collect();
         }
@@ -261,6 +295,49 @@ fn plan(
     Ok(plan)
 }
 
+/// Whether the file on the disk is another version than the one in the archive: newer, or
+/// `both_ways` also older, or of another size.
+fn has_changed(old: &ArchiveEntry, new: &InputItem, both_ways: bool) -> bool {
+    // ZIP stores every other second, and FAT disks do the same.
+    const TOLERANCE: i64 = 2;
+    let parse = |time: &str| NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S").ok();
+    let old_time = old.modified.as_deref().and_then(parse);
+    let new_time = modified_of(&new.disk_path).and_then(|t| parse(&format_time(t)));
+    let (Some(old_time), Some(new_time)) = (old_time, new_time) else {
+        return true;
+    };
+    let newer = (new_time - old_time).num_seconds();
+    old.size != new.size || newer > TOLERANCE || (both_ways && newer < -TOLERANCE)
+}
+
+/// Whether an entry belongs to one of the added folders, but is no longer there on the disk.
+fn is_gone(path: &str, folder: &str, inputs: &[PathBuf]) -> bool {
+    let below = |path: &str, dir: &str| {
+        let rest = path.get(..dir.len()).filter(|start| fold(start) == fold(dir))?;
+        path[rest.len()..].strip_prefix('/').map(str::to_owned)
+    };
+    let path = match folder {
+        "" => Some(path.to_owned()),
+        folder => below(path, folder),
+    };
+    let Some(path) = path else {
+        return false;
+    };
+    let copies: Vec<PathBuf> = inputs
+        .iter()
+        .filter(|input| input.is_dir())
+        .filter_map(|input| {
+            let name = input.file_name()?.to_str()?;
+            below(&path, name).map(|rest| input.join(rest))
+        })
+        .collect();
+    // An error other than "not found" says nothing about the file, so it stays.
+    let missing = |copy: &PathBuf| {
+        fs::symlink_metadata(copy).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    };
+    !copies.is_empty() && copies.iter().all(missing)
+}
+
 fn kind_conflict(path: &str) -> RustyRarError {
     RustyRarError::InvalidInput(format!(
         "'{path}' is a file on one side and a folder on the other"
@@ -288,18 +365,31 @@ pub fn edit_archive(
             ));
         }
         let password = opts.password.as_deref().filter(|s| !s.is_empty());
-        let before = list_archive(path, password)?.entries;
+        let before = list_archive_with(path, password, opts.names)?.entries;
         let mut warnings = Vec::new();
         let plan = plan(opts, &before, &mut warnings)?;
         let files = plan.added.iter().filter(|i| !i.is_dir).count();
         let bytes = plan.added.iter().map(|i| i.size).sum();
         tracker.set_totals(files as u64, bytes);
+        if plan.added.is_empty() && plan.dropped.is_empty() && plan.renamed.is_empty() {
+            // An update that found nothing new.
+            tracker.finish();
+            return Ok(OperationSummary {
+                output_path: path.clone(),
+                format,
+                files_processed: 0,
+                bytes_processed: 0,
+                elapsed_ms: tracker.elapsed().as_millis() as u64,
+                average_speed_mb_s: 0.0,
+                warnings,
+            });
+        }
 
         let mut output = PendingArchive::begin(path, true)?;
         let out = output.writer();
         match format {
             ArchiveFormat::Zip => {
-                zip_fmt::edit_zip(path, out, &plan, password, tracker, cancel)?.flush()?;
+                zip_fmt::edit_zip(path, out, &plan, password, opts.names, tracker, cancel)?.flush()?;
             }
             ArchiveFormat::SevenZ => {
                 sevenz_fmt::edit_7z(path, out, &plan, password, tracker, cancel)?.flush()?;
@@ -308,7 +398,7 @@ pub fn edit_archive(
         }
         cancel.check()?;
 
-        let after: HashMap<String, Option<u64>> = list_archive(output.path(), password)?
+        let after: HashMap<String, Option<u64>> = list_archive_with(output.path(), password, opts.names)?
             .entries
             .into_iter()
             .map(|e| (e.path, (!e.is_dir).then_some(e.size)))
@@ -326,6 +416,14 @@ pub fn edit_archive(
             output_path: path.clone(),
             format,
             files_processed: match &opts.edit {
+                ArchiveEdit::Add { mode: AddMode::Sync, .. } => {
+                    let new: HashSet<String> =
+                        plan.added.iter().map(|i| fold(&i.archive_path)).collect();
+                    let removed = |e: &&ArchiveEntry| {
+                        !e.is_dir && plan.dropped.contains(&e.path) && !new.contains(&fold(&e.path))
+                    };
+                    files + before.iter().filter(removed).count()
+                }
                 ArchiveEdit::Add { .. } | ArchiveEdit::Replace { .. } => files,
                 ArchiveEdit::Delete(_) => plan.dropped.len(),
                 ArchiveEdit::Rename { .. } => plan.renamed.len(),

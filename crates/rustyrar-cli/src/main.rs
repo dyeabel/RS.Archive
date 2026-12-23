@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use rustyrar_core::{
-    ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
-    ExtractOptions, ExtractTarget, InputState, OnExisting, OperationSummary, ProgressTracker, Sources, create_archive,
-    detect_by_extension, edit_archive, extract_archive, list_archive, preview_entry, test_archive,
+    AddMode, ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
+    ExtractOptions, ExtractTarget, InputState, NameEncoding, OnExisting, OperationSummary, ProgressTracker, Sources, create_archive,
+    detect_by_extension, edit_archive, extract_archive, list_archive_with, preview_entry, test_archive,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -85,6 +85,9 @@ enum Commands {
         archive: PathBuf,
         #[arg(short, long)]
         password: Option<String>,
+        /// Character set of the names in an old ZIP archive, such as 852, 1250, or shift-jis
+        #[arg(long, value_name = "CHARSET", value_parser = parse_names, default_value = "auto")]
+        names: NameEncoding,
         #[arg(long)]
         json: bool,
     },
@@ -101,6 +104,12 @@ enum Commands {
         password: Option<String>,
         #[arg(short = 'j', long, default_value_t = 0)]
         threads: usize,
+        /// Dictionary of 7z, XZ, and Zstandard, such as 64M; larger packs better and needs more memory
+        #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+        dictionary: Option<u64>,
+        /// Compress similar files together (only .7z)
+        #[arg(long)]
+        solid: bool,
         /// Replace the output file if it already exists
         #[arg(long)]
         overwrite: bool,
@@ -127,6 +136,25 @@ enum Commands {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Bring an archive up to date: add new files, and replace those that have changed
+    Update {
+        archive: PathBuf,
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Folder inside the archive where they are
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(short, long, value_enum, default_value_t = CliLevel::Normal)]
+        level: CliLevel,
+        #[arg(short, long)]
+        password: Option<String>,
+        /// Also delete entries that are no longer in the given folders
+        #[arg(long, conflicts_with = "freshen")]
+        sync: bool,
+        /// Only replace what has changed, and add nothing new
+        #[arg(long)]
+        freshen: bool,
+    },
     /// Delete entries from an archive, folders with everything in them
     Delete {
         archive: PathBuf,
@@ -143,7 +171,7 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Extract an archive (.zip, .rar, .7z, .tar, .gz, .zst, .xz, .bz2, and compressed .tar)
+    /// Extract an archive (.zip, .rar, .7z, .tar, .gz, .zst, .xz, .bz2, compressed .tar, .iso, .cab, .msi, .wim)
     Extract {
         archive: PathBuf,
         /// Extract directly beside the archive
@@ -174,6 +202,9 @@ enum Commands {
         /// Stop after writing this many MB (0 = unlimited; default: archive-bomb guard)
         #[arg(long, value_name = "MB")]
         max_size: Option<u64>,
+        /// Character set of the names in an old ZIP archive, such as 852, 1250, or shift-jis
+        #[arg(long, value_name = "CHARSET", value_parser = parse_names, default_value = "auto")]
+        names: NameEncoding,
     },
     /// Verify archive integrity and checksums
     Test {
@@ -210,9 +241,10 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
         Commands::List {
             archive,
             password,
+            names,
             json,
         } => {
-            let listing = list_archive(&archive, password.as_deref())?;
+            let listing = list_archive_with(&archive, password.as_deref(), names)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
             } else {
@@ -251,6 +283,8 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             level,
             password,
             threads,
+            dictionary,
+            solid,
             overwrite,
             volume_size,
             verify,
@@ -272,6 +306,8 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 threads,
                 overwrite,
                 part_size: volume_size,
+                dictionary: dictionary.map(|d| d.min(u32::MAX.into()) as u32),
+                solid,
             };
             let summary = create_archive(&opts, &tracker, cancel)?;
             print_summary("Created", &summary);
@@ -308,9 +344,30 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 inputs,
                 folder,
                 level: level.into(),
-                overwrite,
+                mode: if overwrite { AddMode::Replace } else { AddMode::Fail },
             };
             run_edit("Added to", archive, password, edit, cancel)?;
+        }
+        Commands::Update {
+            archive,
+            inputs,
+            folder,
+            level,
+            password,
+            sync,
+            freshen,
+        } => {
+            let edit = ArchiveEdit::Add {
+                inputs,
+                folder,
+                level: level.into(),
+                mode: match (sync, freshen) {
+                    (true, _) => AddMode::Sync,
+                    (_, true) => AddMode::Freshen,
+                    _ => AddMode::Update,
+                },
+            };
+            run_edit("Updated", archive, password, edit, cancel)?;
         }
         Commands::Delete {
             archive,
@@ -341,6 +398,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             keep_both,
             threads,
             max_size,
+            names,
         } => {
             let target = if let Some(dir) = output {
                 ExtractTarget::Custom(dir)
@@ -370,6 +428,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                     0 => u64::MAX,
                     mb => mb.saturating_mul(1024 * 1024),
                 }),
+                names,
             };
             let summary = extract_archive(&opts, threads, &tracker, cancel)?;
             print_summary("Extracted to", &summary);
@@ -428,11 +487,28 @@ fn run_edit(
     let opts = EditOptions {
         archive_path,
         password,
+        names: NameEncoding::Auto,
         edit,
     };
     let summary = edit_archive(&opts, &make_cli_tracker("edit"), cancel)?;
     print_summary(what, &summary);
     Ok(())
+}
+
+/// `852`, `cp852`, `windows-1250`, `shift_jis`, ...
+fn parse_names(text: &str) -> Result<NameEncoding, String> {
+    let plain = |s: &str| s.to_ascii_lowercase().replace(['-', '_', ' '], "");
+    let wanted = plain(text);
+    let known = |e: NameEncoding| plain(&format!("{e:?}"));
+    let same = |e: &NameEncoding| {
+        let name = known(*e);
+        let digits = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        wanted == name || (digits.len() >= 3 && digits == wanted)
+    };
+    NameEncoding::ALL.into_iter().find(same).ok_or_else(|| {
+        let all: Vec<String> = NameEncoding::ALL.into_iter().map(known).collect();
+        format!("use one of: {}", all.join(", "))
+    })
 }
 
 /// `25M`, `4G`, `700KB`, or plain bytes.

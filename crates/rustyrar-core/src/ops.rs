@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use crate::RustyRarError;
 use crate::detect::{archive_folder_stem, detect_format};
 use crate::formats::{archive_size, matches_selection};
-use crate::formats::{rar_fmt, sevenz_fmt, stream_fmt, tar_fmt, zip_fmt};
+use crate::formats::{image, rar_fmt, sevenz_fmt, stream_fmt, tar_fmt, zip_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OnExisting,
     OperationSummary, PreviewContent, TestSummary,
 };
+use crate::names::NameEncoding;
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::sanitize_extract_path;
 
@@ -99,7 +100,7 @@ fn check_no_conflicts(opts: &ExtractOptions, dest: &Path) -> Result<(), RustyRar
         return Ok(());
     }
     let pw = opts.password.as_deref().filter(|s| !s.is_empty());
-    let Ok(listing) = list_archive(&opts.archive_path, pw) else {
+    let Ok(listing) = list_archive_with(&opts.archive_path, pw, opts.names) else {
         return Ok(()); // the extraction itself reports what is wrong
     };
     for e in listing.entries.iter().filter(|e| !e.is_dir) {
@@ -118,12 +119,22 @@ pub fn list_archive(
     archive_path: &Path,
     password: Option<&str>,
 ) -> Result<ArchiveListing, RustyRarError> {
+    list_archive_with(archive_path, password, NameEncoding::Auto)
+}
+
+/// Like `list_archive`, with a chosen character set for the names in an old ZIP archive.
+pub fn list_archive_with(
+    archive_path: &Path,
+    password: Option<&str>,
+    names: NameEncoding,
+) -> Result<ArchiveListing, RustyRarError> {
     guarded(|| {
         let format = detect_format(archive_path)?;
         match format {
-            ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password),
+            ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password, names),
             ArchiveFormat::SevenZ => sevenz_fmt::list_7z(archive_path, password),
             ArchiveFormat::Rar => rar_fmt::list_rar(archive_path, password),
+            f if f.is_image() => image::list(archive_path, format),
             f if f.is_tar() => tar_fmt::list_tar(archive_path, format),
             _ => stream_fmt::list_single(archive_path, format),
         }
@@ -169,6 +180,7 @@ pub fn extract_archive(
                 pw,
                 &opts.selected_entries,
                 opts.existing,
+                opts.names,
                 threads,
                 tracker,
                 cancel,
@@ -186,6 +198,15 @@ pub fn extract_archive(
                 &opts.archive_path,
                 &dest_dir,
                 pw,
+                &opts.selected_entries,
+                opts.existing,
+                tracker,
+                cancel,
+            ),
+            f if f.is_image() => image::extract(
+                &opts.archive_path,
+                &dest_dir,
+                format,
                 &opts.selected_entries,
                 opts.existing,
                 tracker,
@@ -222,7 +243,7 @@ pub fn create_archive(
     guarded_job(tracker, cancel, || {
         if !opts.format.supports_create() {
             return Err(RustyRarError::UnsupportedFormat(format!(
-                "creating {} archives is not supported (RAR is extract-only)",
+                "creating {} archives is not supported (they can only be extracted)",
                 opts.format.label()
             )));
         }
@@ -235,42 +256,9 @@ pub fn create_archive(
         }
 
         match opts.format {
-            ArchiveFormat::Zip => zip_fmt::create_zip(
-                &opts.inputs,
-                &opts.output_path,
-                opts.overwrite,
-                opts.part_size,
-                opts.level,
-                pw,
-                opts.threads,
-                tracker,
-                cancel,
-            ),
-            ArchiveFormat::SevenZ => sevenz_fmt::create_7z(
-                &opts.inputs,
-                &opts.output_path,
-                opts.overwrite,
-                opts.part_size,
-                opts.level,
-                pw,
-                opts.threads,
-                tracker,
-                cancel,
-            ),
-            ArchiveFormat::Rar => Err(RustyRarError::UnsupportedFormat(
-                "creating RAR archives is not supported".to_owned(),
-            )),
-            _ => stream_fmt::create(
-                &opts.inputs,
-                &opts.output_path,
-                opts.overwrite,
-                opts.part_size,
-                opts.format,
-                opts.level,
-                opts.threads,
-                tracker,
-                cancel,
-            ),
+            ArchiveFormat::Zip => zip_fmt::create_zip(opts, pw, tracker, cancel),
+            ArchiveFormat::SevenZ => sevenz_fmt::create_7z(opts, pw, tracker, cancel),
+            _ => stream_fmt::create(opts, tracker, cancel),
         }
     })
 }
@@ -289,6 +277,7 @@ pub fn test_archive(
             ArchiveFormat::Zip => zip_fmt::test_zip(archive_path, pw, tracker, cancel),
             ArchiveFormat::SevenZ => sevenz_fmt::test_7z(archive_path, pw, tracker, cancel),
             ArchiveFormat::Rar => rar_fmt::test_rar(archive_path, pw, tracker, cancel),
+            f if f.is_image() => image::test(archive_path, format, tracker, cancel),
             f if f.is_tar() => tar_fmt::test_tar(archive_path, format, tracker, cancel),
             _ => stream_fmt::test_single(archive_path, format, tracker, cancel),
         }
@@ -308,6 +297,7 @@ pub fn preview_entry(
             ArchiveFormat::Zip => zip_fmt::preview_zip(archive_path, entry_path, pw),
             ArchiveFormat::SevenZ => sevenz_fmt::preview_7z(archive_path, entry_path, pw),
             ArchiveFormat::Rar => rar_fmt::preview_rar(archive_path, entry_path, pw),
+            f if f.is_image() => image::preview(archive_path, format, entry_path),
             f if f.is_tar() => tar_fmt::preview_tar(archive_path, format, entry_path),
             _ => stream_fmt::preview_single(archive_path, format, entry_path),
         }

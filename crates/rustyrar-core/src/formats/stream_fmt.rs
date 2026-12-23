@@ -13,9 +13,11 @@ use tar::Builder;
 
 use crate::RustyRarError;
 use crate::formats::tar_fmt::write_tar_items;
-use crate::formats::{archive_size, build_listing, collect_input_items, make_entry};
+use crate::formats::{
+    archive_size, build_listing, collect_input_items, lzma_dictionary, lzma_threads, make_entry,
+};
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OnExisting, OperationSummary, PreviewContent,
+    ArchiveFormat, ArchiveListing, CompressionLevel, CreateOptions, OnExisting, OperationSummary, PreviewContent,
     TestSummary,
 };
 use crate::output::{ExtractSession, PendingArchive, modified_of, unix_time};
@@ -36,7 +38,7 @@ pub(crate) fn open(path: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>, 
         TarZst | Zst => Box::new(zstd::stream::read::Decoder::with_buffer(file)?),
         TarXz | Xz => Box::new(XzReader::new_mem_limit(file, true, XZ_MEMORY_KB)),
         TarBz2 | Bz2 => Box::new(MultiBzDecoder::new(file)),
-        Zip | SevenZ | Rar => {
+        _ => {
             return Err(RustyRarError::UnsupportedFormat(path.display().to_string()));
         }
     })
@@ -55,6 +57,8 @@ pub(crate) struct EncoderSettings {
     pub level: CompressionLevel,
     /// 0 uses every processor.
     pub threads: usize,
+    /// As in `CreateOptions`.
+    pub dictionary: Option<u32>,
     /// Expected amount of data; a small one is not worth several threads.
     pub size: u64,
     /// Stored in a GZip header; 0 for none.
@@ -84,19 +88,24 @@ impl<W: Write> Encoder<W> {
                 let mut encoder = zstd::stream::write::Encoder::new(out, level.zstd_level())?;
                 encoder.include_checksum(true)?;
                 let _ = encoder.multithread(threads as u32);
+                if let Some(wanted) = settings.dictionary {
+                    // Other programs refuse more than 128 MB unless they are told to go on.
+                    let window = wanted.clamp(1 << 17, 1 << 27).ilog2();
+                    encoder.window_log(window)?;
+                    encoder.long_distance_matching(window >= 26)?;
+                }
                 Self::Zst(encoder)
             }
             TarXz | Xz => {
                 const MB: u64 = 1024 * 1024;
                 let mut options = XzOptions::with_preset(level.sevenz_level());
-                let dict = u64::from(options.lzma_options.dict_size);
-                let block = dict.max(32 * MB);
-                // Every thread has its own dictionary and match finder.
-                let fits = 3 * 1024 * MB / (12 * dict + 2 * block);
-                let threads = threads.min(fits.max(1));
+                let dict = lzma_dictionary(level, settings.dictionary, settings.size);
+                options.lzma_options.dict_size = dict;
+                let block = u64::from(dict).max(32 * MB);
+                let threads = lzma_threads(settings.threads, dict, block);
                 if threads > 1 && settings.size > 2 * block {
                     options.set_block_size(NonZeroU64::new(block));
-                    Self::XzMt(Box::new(XzWriterMt::new(out, options, threads as u32)?))
+                    Self::XzMt(Box::new(XzWriterMt::new(out, options, threads)?))
                 } else {
                     Self::Xz(Box::new(XzWriter::new(out, options)?))
                 }
@@ -105,7 +114,7 @@ impl<W: Write> Encoder<W> {
                 out,
                 bzip2::Compression::new(level.bzip2_level()),
             )),
-            Zip | SevenZ | Rar => {
+            _ => {
                 return Err(RustyRarError::UnsupportedFormat(format.label().to_owned()));
             }
         })
@@ -163,28 +172,34 @@ fn summary(
 }
 
 /// Pack files into a TAR archive with any compression, or one file into a compressed stream.
-#[allow(clippy::too_many_arguments)]
 pub fn create(
-    inputs: &[PathBuf],
-    output_path: &Path,
-    overwrite: bool,
-    part_size: Option<u64>,
-    format: ArchiveFormat,
-    level: CompressionLevel,
-    threads: usize,
+    opts: &CreateOptions,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    let one_file = matches!(inputs, [one] if one.is_file());
+    let CreateOptions {
+        inputs,
+        output_path,
+        overwrite,
+        part_size,
+        format,
+        level,
+        threads,
+        dictionary,
+        ..
+    } = opts;
+    let (format, level, threads) = (*format, *level, *threads);
+    let one_file = matches!(&inputs[..], [one] if one.is_file());
     // Several files packed as .zst have always become a TAR inside of it.
     if format.is_tar() || (format == ArchiveFormat::Zst && !one_file) {
         let input = collect_input_items(inputs, output_path)?;
         tracker.set_totals(input.file_count(), input.total_bytes);
-        let mut output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
+        let mut output = PendingArchive::begin_split(output_path, *overwrite, *part_size)?;
         let settings = EncoderSettings {
             level,
             threads,
+            dictionary: *dictionary,
             size: input.total_bytes,
             mtime: 0,
         };
@@ -207,10 +222,11 @@ pub fn create(
     tracker.set_totals(1, size);
     tracker.set_current_file(src.file_name().unwrap_or_default().to_string_lossy());
     let modified = modified_of(src);
-    let mut output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
+    let mut output = PendingArchive::begin_split(output_path, *overwrite, *part_size)?;
     let settings = EncoderSettings {
         level,
         threads,
+        dictionary: *dictionary,
         size,
         mtime: modified
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

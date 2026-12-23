@@ -28,6 +28,10 @@ zstd = { version = "0.14", features = ["zstdmt"] }
 # The versions that zip and sevenz-rust2 already bring along.
 bzip2 = "0.6"
 lzma-rust2 = "0.27"
+lzxd = "0.2"
+msi = "0.11"
+encoding_rs = "0.8"
+sha1 = "0.11"
 unrar = "0.5.8"
 clap = { version = "4.5", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }

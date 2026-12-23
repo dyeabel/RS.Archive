@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::formats::stream_fmt;
@@ -44,6 +44,10 @@ pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> 
         Some("zst") | Some("zstd") => Ok(ArchiveFormat::Zst),
         Some("xz") => Ok(ArchiveFormat::Xz),
         Some("bz2") | Some("bzip2") => Ok(ArchiveFormat::Bz2),
+        Some("iso") | Some("udf") => Ok(ArchiveFormat::Iso),
+        Some("cab") => Ok(ArchiveFormat::Cab),
+        Some("msi") | Some("msm") | Some("msp") => Ok(ArchiveFormat::Msi),
+        Some("wim") | Some("swm") | Some("esd") => Ok(ArchiveFormat::Wim),
         _ => Err(RustyRarError::UnsupportedFormat(
             path.display().to_string(),
         )),
@@ -93,9 +97,27 @@ fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, RustyRarError> 
         return Ok(Some(if named || holds_tar(path, single) { tar } else { single }));
     }
 
+    if buf.starts_with(b"MSCF\0\0\0\0") {
+        return Ok(Some(ArchiveFormat::Cab));
+    }
+    if buf.starts_with(b"MSWIM\0\0\0") {
+        return Ok(Some(ArchiveFormat::Wim));
+    }
+    // Old Word and Excel files are compound files too, so the name has to say that it is an MSI.
+    if buf.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return Ok(Some(ArchiveFormat::Msi).filter(|&f| matches!(detect_by_extension(path), Ok(e) if e == f)));
+    }
+
     // TAR: "ustar" at offset 257
     if buf.len() >= 263 && &buf[257..262] == b"ustar" {
         return Ok(Some(ArchiveFormat::Tar));
+    }
+
+    // Disk images start with 16 sectors for the boot loader.
+    let mut volume = [0u8; 6];
+    f.seek(SeekFrom::Start(16 * 2048))?;
+    if read_exact_prefix(&mut f, &mut volume) && matches!(&volume[1..], b"CD001" | b"BEA01") {
+        return Ok(Some(ArchiveFormat::Iso));
     }
 
     Ok(None)

@@ -1,3 +1,4 @@
+pub mod image;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
 pub mod stream_fmt;
@@ -9,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::model::{ArchiveEntry, ArchiveListing, ArchiveFormat};
+use crate::model::{ArchiveEntry, ArchiveListing, ArchiveFormat, CompressionLevel};
 use crate::security::normalize_archive_entry_path;
 use crate::RustyRarError;
 use crate::volumes::is_part_of;
@@ -241,6 +242,60 @@ pub fn build_listing(
         has_encrypted_entries,
         entries,
     })
+}
+
+/// How far back an LZMA encoder looks: what was asked for, or what the level brings along. More
+/// than the data has only costs memory.
+pub(crate) fn lzma_dictionary(level: CompressionLevel, wanted: Option<u32>, size: u64) -> u32 {
+    const MIN: u32 = 64 * 1024;
+    const MAX: u32 = 1024 * 1024 * 1024 - 1;
+    let preset = lzma_rust2::XzOptions::with_preset(level.sevenz_level());
+    let dictionary = wanted.unwrap_or(preset.lzma_options.dict_size);
+    let useful = size.checked_next_power_of_two().unwrap_or(u64::MAX).min(MAX.into()) as u32;
+    dictionary.min(useful).clamp(MIN, MAX)
+}
+
+/// How many LZMA encoders may run at once. Every one has its own dictionary and match finder, so
+/// a large dictionary with many threads would take more memory than the computer has.
+pub(crate) fn lzma_threads(threads: usize, dictionary: u32, block: u64) -> u32 {
+    const GB: u64 = 1024 * 1024 * 1024;
+    let budget = (free_memory().unwrap_or(4 * GB) / 2).max(GB);
+    let fits = budget / (12 * u64::from(dictionary) + 2 * block);
+    let threads = match threads {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    } as u64;
+    threads.min(fits).clamp(1, 256) as u32
+}
+
+#[cfg(windows)]
+fn free_memory() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total: u64,
+        available: u64,
+        rest: [u64; 5],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        length: size_of::<MemoryStatus>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure has the documented layout and says how long it is.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.available)
+}
+
+#[cfg(not(windows))]
+fn free_memory() -> Option<u64> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024)
 }
 
 /// Check if an entry path matches any selected entry or folder prefix.

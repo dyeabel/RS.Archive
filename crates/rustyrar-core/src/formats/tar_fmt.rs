@@ -95,6 +95,7 @@ pub(crate) fn edit_tar<W: Write>(
     cancel: &CancelToken,
 ) -> Result<W, RustyRarError> {
     let settings = EncoderSettings {
+        dictionary: None,
         level: plan.level,
         threads: 0,
         size: u64::MAX,

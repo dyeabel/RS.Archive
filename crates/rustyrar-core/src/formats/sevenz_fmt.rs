@@ -10,10 +10,11 @@ use std::path::Path;
 use crate::RustyRarError;
 use crate::edit::{EditPlan, Mapped};
 use crate::formats::{
-    InputItem, build_listing, collect_input_items, make_entry, matches_selection,
+    InputItem, build_listing, collect_input_items, lzma_dictionary, lzma_threads, make_entry,
+    matches_selection,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OnExisting, OperationSummary, PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, CreateOptions, OnExisting, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::output::{ExtractSession, PendingArchive, format_time, windows_time};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
@@ -52,33 +53,29 @@ pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, Ru
     build_listing(path, ArchiveFormat::SevenZ, entries)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn create_7z(
-    inputs: &[std::path::PathBuf],
-    output_path: &Path,
-    overwrite: bool,
-    part_size: Option<u64>,
-    level: CompressionLevel,
+    opts: &CreateOptions,
     password: Option<&str>,
-    threads: usize,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    let input = collect_input_items(inputs, output_path)?;
+    let input = collect_input_items(&opts.inputs, &opts.output_path)?;
     tracker.set_totals(input.file_count(), input.total_bytes);
 
-    let mut output = PendingArchive::begin_split(output_path, overwrite, part_size)?;
+    let mut output = PendingArchive::begin_split(&opts.output_path, opts.overwrite, opts.part_size)?;
     let mut writer = ArchiveWriter::new(output.writer()).map_err(|e| map_7z_error(e, false))?;
-    write_7z_items(
-        &mut writer,
-        &input.items,
-        level,
+    let packing = Packing {
+        level: opts.level,
         password,
-        threads,
-        tracker,
-        cancel,
-    )?;
+        threads: opts.threads,
+        dictionary: opts.dictionary,
+    };
+    if opts.solid && opts.level != CompressionLevel::Store {
+        write_7z_solid(&mut writer, &input.items, packing, tracker, cancel)?;
+    } else {
+        write_7z_items(&mut writer, &input.items, packing, tracker, cancel)?;
+    }
     writer.finish()?.flush()?;
     let output_path = output.commit(None)?;
     tracker.finish();
@@ -94,55 +91,143 @@ pub fn create_7z(
     })
 }
 
-fn methods(
-    size: u64,
+/// How new data is packed.
+#[derive(Clone, Copy, Default)]
+struct Packing<'a> {
     level: CompressionLevel,
-    password: Option<&str>,
+    password: Option<&'a str>,
     threads: usize,
-) -> Vec<EncoderConfiguration> {
-    let threads = match threads {
-        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-        n => n,
-    } as u32;
-    let compression = match level {
-        CompressionLevel::Store => EncoderConfiguration::new(EncoderMethod::COPY),
-        // Independent chunks cost some ratio, so only files spanning several use threads.
-        _ if size > 2 * LZMA_CHUNK && threads > 1 => {
-            Lzma2Options::from_level_mt(level.sevenz_level(), threads, LZMA_CHUNK).into()
+    dictionary: Option<u32>,
+}
+
+impl Packing<'_> {
+    fn methods(&self, size: u64) -> Vec<EncoderConfiguration> {
+        let level = self.level.sevenz_level();
+        let compression = if self.level == CompressionLevel::Store {
+            EncoderConfiguration::new(EncoderMethod::COPY)
+        } else {
+            // Independent chunks cost some ratio, so only data spanning several uses threads.
+            let dictionary = lzma_dictionary(self.level, self.dictionary, size);
+            let chunk = LZMA_CHUNK.max(u64::from(dictionary) * 2);
+            let threads = lzma_threads(self.threads, dictionary, chunk);
+            let mut options = if size > 2 * chunk && threads > 1 {
+                Lzma2Options::from_level_mt(level, threads, chunk)
+            } else {
+                Lzma2Options::from_level(level)
+            };
+            options.set_dictionary_size(dictionary);
+            options.into()
+        };
+        match self.password {
+            Some(pw) => vec![
+                AesEncoderOptions::new(Password::from(pw)).into(),
+                compression,
+            ],
+            None => vec![compression],
         }
-        _ => Lzma2Options::from_level(level.sevenz_level()).into(),
-    };
-    match password {
-        Some(pw) => vec![
-            AesEncoderOptions::new(Password::from(pw)).into(),
-            compression,
-        ],
-        None => vec![compression],
     }
+}
+
+fn new_entry(item: &InputItem) -> SevenZEntry {
+    let mut entry = SevenZEntry::from_path(&item.disk_path, item.archive_path.clone());
+    if let Some(attributes) = item.attributes {
+        entry.has_windows_attributes = true;
+        entry.windows_attributes = attributes;
+    }
+    entry
+}
+
+/// A file of a solid block. It is open only while it is its turn.
+struct Queued<'a> {
+    item: &'a InputItem,
+    file: Option<TrackedReader<'a, File>>,
+    tracker: &'a ProgressTracker,
+    cancel: &'a CancelToken,
+}
+
+impl Read for Queued<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.file.is_none() {
+            self.tracker.set_current_file(&self.item.archive_path);
+            let file = File::open(&self.item.disk_path)?;
+            self.file = Some(TrackedReader::new(file, self.tracker, self.cancel));
+        }
+        let read = self.file.as_mut().unwrap().read(buf)?;
+        if read == 0 {
+            self.file = None;
+            self.tracker.inc_files(1);
+        }
+        Ok(read)
+    }
+}
+
+/// Pack files of the same type next to each other in common blocks.
+fn write_7z_solid<W: Write + Seek>(
+    writer: &mut ArchiveWriter<W>,
+    items: &[InputItem],
+    packing: Packing,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<(), RustyRarError> {
+    let (mut files, rest): (Vec<&InputItem>, Vec<&InputItem>) =
+        items.iter().partition(|i| !i.is_dir && i.size > 0);
+    let rest: Vec<InputItem> = rest.into_iter().cloned().collect();
+    write_7z_items(writer, &rest, packing, tracker, cancel)?;
+    files.sort_by_cached_key(|i| {
+        let name = i.archive_path.rsplit('/').next().unwrap_or_default().to_lowercase();
+        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext).to_owned();
+        (ext, name)
+    });
+    // One huge block would have to be unpacked whole for its last file.
+    let total = files.iter().map(|f| f.size).sum();
+    let dictionary = u64::from(lzma_dictionary(packing.level, packing.dictionary, total));
+    let limit = (dictionary * 64).clamp(256 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+    let mut files = &files[..];
+    while !files.is_empty() {
+        cancel.check()?;
+        let mut size = 0;
+        let count = files
+            .iter()
+            .take_while(|f| {
+                size += f.size;
+                size <= limit
+            })
+            .count()
+            .max(1);
+        let (block, later) = files.split_at(count);
+        files = later;
+        writer.set_content_methods(packing.methods(block.iter().map(|f| f.size).sum()));
+        let entries = block.iter().map(|item| new_entry(item)).collect();
+        let readers = block
+            .iter()
+            .map(|&item| {
+                let file = None;
+                Queued { item, file, tracker, cancel }.into()
+            })
+            .collect();
+        writer
+            .push_archive_entries(entries, readers)
+            .map_err(|e| map_7z_error(e, false))?;
+    }
+    Ok(())
 }
 
 fn write_7z_items<W: Write + Seek>(
     writer: &mut ArchiveWriter<W>,
     items: &[InputItem],
-    level: CompressionLevel,
-    password: Option<&str>,
-    threads: usize,
+    packing: Packing,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<(), RustyRarError> {
     for item in items {
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
-        let mut entry = SevenZEntry::from_path(&item.disk_path, item.archive_path.clone());
-        if let Some(attributes) = item.attributes {
-            entry.has_windows_attributes = true;
-            entry.windows_attributes = attributes;
-        }
+        let entry = new_entry(item);
         // An empty file must be stored without a stream, otherwise other tools reject the archive.
         let source = if item.is_dir || item.size == 0 {
             None
         } else {
-            writer.set_content_methods(methods(item.size, level, password, threads));
+            writer.set_content_methods(packing.methods(item.size));
             Some(TrackedReader::new(
                 File::open(&item.disk_path)?,
                 tracker,
@@ -243,9 +328,11 @@ pub(crate) fn edit_7z<W: Write + Seek>(
                     io::copy(r, &mut io::sink())?;
                     return Ok(true);
                 }
-                let level = CompressionLevel::Normal;
-                let password = password.filter(|_| encrypted);
-                writer.set_content_methods(methods(entry.size, level, password, 0));
+                let packing = Packing {
+                    password: password.filter(|_| encrypted),
+                    ..Default::default()
+                };
+                writer.set_content_methods(packing.methods(entry.size));
                 let mut entry = entry.clone();
                 entry.name = new_name(&entry);
                 writer.push_archive_entry(entry, Some(r))?;
@@ -268,17 +355,14 @@ pub(crate) fn edit_7z<W: Write + Seek>(
             plan.take_over(&mut added, &norm, Some(entry.windows_attributes));
         }
     }
-    write_7z_items(
-        &mut writer,
-        &added,
-        plan.level,
-        new_password,
-        0,
-        tracker,
-        cancel,
-    )?;
+    let packing = Packing {
+        level: plan.level,
+        password: new_password,
+        ..Default::default()
+    };
+    write_7z_items(&mut writer, &added, packing, tracker, cancel)?;
     // Copied blocks say nothing about the header, so name its password explicitly.
-    writer.set_content_methods(methods(0, plan.level, new_password, 0));
+    writer.set_content_methods(packing.methods(0));
     Ok(writer.finish()?)
 }
 

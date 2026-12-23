@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::names::NameEncoding;
+
 /// Supported archive and single-stream compression formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +19,10 @@ pub enum ArchiveFormat {
     Zst,
     Xz,
     Bz2,
+    Iso,
+    Cab,
+    Msi,
+    Wim,
 }
 
 impl ArchiveFormat {
@@ -35,6 +41,10 @@ impl ArchiveFormat {
             Self::Zst => "ZST",
             Self::Xz => "XZ",
             Self::Bz2 => "BZ2",
+            Self::Iso => "ISO",
+            Self::Cab => "CAB",
+            Self::Msi => "MSI",
+            Self::Wim => "WIM",
         }
     }
 
@@ -53,12 +63,21 @@ impl ArchiveFormat {
             Self::Zst => "zst",
             Self::Xz => "xz",
             Self::Bz2 => "bz2",
+            Self::Iso => "iso",
+            Self::Cab => "cab",
+            Self::Msi => "msi",
+            Self::Wim => "wim",
         }
     }
 
     /// Whether this format supports creating new archives in RustyRAR.
     pub fn supports_create(self) -> bool {
-        self != Self::Rar
+        self != Self::Rar && !self.is_image()
+    }
+
+    /// Disk images and installers, which are only read.
+    pub fn is_image(self) -> bool {
+        matches!(self, Self::Iso | Self::Cab | Self::Msi | Self::Wim)
     }
 
     /// A TAR archive, compressed or not.
@@ -208,6 +227,13 @@ pub struct CreateOptions {
     /// Split a larger archive into parts of this many bytes (`name.001`, `name.002`, ...).
     #[serde(default)]
     pub part_size: Option<u64>,
+    /// How far back 7z, XZ, and Zstandard look for repeated data, in bytes. `None` leaves it to
+    /// the compression level.
+    #[serde(default)]
+    pub dictionary: Option<u32>,
+    /// 7z: compress similar files together. Smaller, but one file takes longer to get out.
+    #[serde(default)]
+    pub solid: bool,
 }
 
 /// What to do with a file that already exists where an entry is extracted to.
@@ -239,6 +265,9 @@ pub struct ExtractOptions {
     /// `Some(u64::MAX)` disables it.
     #[serde(default)]
     pub max_output_bytes: Option<u64>,
+    /// The character set of the names in an old ZIP archive.
+    #[serde(default)]
+    pub names: NameEncoding,
 }
 
 /// Result summary after an extraction or creation operation.
