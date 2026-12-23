@@ -68,6 +68,10 @@ const FORMAT_EXT: Record<ArchiveFormat, string> = {
   bz2: "bz2",
   gz: "gz",
   rar: "rar",
+  iso: "iso",
+  cab: "cab",
+  msi: "msi",
+  wim: "wim",
 };
 
 export function CreateArchiveDialog({

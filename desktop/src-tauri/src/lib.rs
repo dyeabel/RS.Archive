@@ -372,6 +372,7 @@ async fn prepare_drag_out_cmd(
             selected_entries: entries.clone(),
             existing: OnExisting::Replace,
             max_output_bytes: None,
+            names: Default::default(),
         };
         let tracker = ProgressTracker::noop("drag-extract");
         let cancel = CancelToken::new();

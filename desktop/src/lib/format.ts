@@ -75,6 +75,10 @@ export function stripArchiveExtension(fileName: string): string {
     ".zst",
     ".xz",
     ".bz2",
+    ".iso",
+    ".cab",
+    ".msi",
+    ".wim",
   ]) {
     if (lower.endsWith(ext) && fileName.length > ext.length) {
       return fileName.slice(0, fileName.length - ext.length);
