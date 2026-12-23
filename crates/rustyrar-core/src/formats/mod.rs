@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 use crate::model::{ArchiveEntry, ArchiveListing, ArchiveFormat};
 use crate::security::normalize_archive_entry_path;
 use crate::RustyRarError;
+use crate::volumes::is_part_of;
 
 /// Source item collected from disk for archiving.
 #[derive(Debug, Clone)]
@@ -36,8 +37,9 @@ impl InputSet {
 }
 
 /// Recursively scan input paths with `walkdir` into clean relative archive entries.
-/// An existing archive at `output` is left out, so it never packs its own older version.
+/// An existing archive at `output`, or its parts, are left out, so it never packs itself.
 pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet, RustyRarError> {
+    let parts_of = output;
     let output = fs::canonicalize(output).ok();
     let mut warnings = Vec::new();
     if inputs.is_empty() {
@@ -112,9 +114,10 @@ pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet
                 }
             };
             if !is_dir
-                && output
-                    .as_ref()
-                    .is_some_and(|o| fs::canonicalize(entry.path()).is_ok_and(|p| p == *o))
+                && (is_part_of(entry.path(), parts_of)
+                    || output
+                        .as_ref()
+                        .is_some_and(|o| fs::canonicalize(entry.path()).is_ok_and(|p| p == *o)))
             {
                 continue;
             }

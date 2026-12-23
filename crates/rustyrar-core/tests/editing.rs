@@ -2,7 +2,7 @@
 
 use rustyrar_core::{
     ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
-    ExtractOptions, ExtractTarget, OperationSummary, ProgressTracker, RustyRarError, Sources,
+    ExtractOptions, ExtractTarget, InputState, OperationSummary, ProgressTracker, RustyRarError, Sources,
     create_archive, edit_archive, extract_archive, first_volume, list_archive, test_archive,
 };
 use std::collections::BTreeMap;
@@ -119,6 +119,14 @@ fn contents(archive: &Path, password: Option<&str>) -> BTreeMap<String, Vec<u8>>
 
 fn names(map: &BTreeMap<String, Vec<u8>>) -> Vec<&str> {
     map.keys().map(String::as_str).collect()
+}
+
+/// Inputs that may be removed after the check.
+fn packed(sources: &Sources, archive: &Path) -> Result<Vec<PathBuf>, RustyRarError> {
+    let t = ProgressTracker::noop("t");
+    let states = sources.verify(archive, None, &t, &CancelToken::new())?;
+    let packed = states.into_iter().filter(|(_, s)| *s == InputState::Packed);
+    Ok(packed.map(|(p, _)| p).collect())
 }
 
 fn no_leftovers(dir: &Path) {
@@ -403,8 +411,7 @@ fn split_archives_round_trip() {
         assert!(listing.archive_size > 7 * PART);
         assert_eq!(contents(&third, None)["d/big.bin"], big);
         let t = ProgressTracker::noop("t");
-        let safe = sources.verify(&first, None, &t, &CancelToken::new());
-        assert_eq!(safe.unwrap(), opts.inputs);
+        assert_eq!(packed(&sources, &first).unwrap(), opts.inputs);
 
         // Parts are never replaced, and split archives are not edited.
         assert!(matches!(
@@ -489,26 +496,16 @@ fn verify_names_only_inputs_that_are_safely_packed() {
             assert_eq!(done.warnings.len(), 1, "{ext}: {:?}", done.warnings);
             fs::write(tmp.path().join("changed.txt"), b"after!").unwrap();
         }
-        let t = ProgressTracker::noop("t");
-        let safe = sources
-            .verify(&archive, None, &t, &CancelToken::new())
-            .unwrap();
+        let safe = packed(&sources, &archive).unwrap();
         let expected = if single { &inputs[..1] } else { &inputs[..2] };
         assert_eq!(safe, expected, "{ext}");
         fs::write(tmp.path().join("dir/late.txt"), b"late").unwrap();
-        let safe = sources
-            .verify(&archive, None, &t, &CancelToken::new())
-            .unwrap();
+        let safe = packed(&sources, &archive).unwrap();
         assert_eq!(safe, &inputs[..1], "{ext}");
 
         let mut data = fs::read(&archive).unwrap();
         data.truncate(data.len() / 2);
         fs::write(&archive, data).unwrap();
-        assert!(
-            sources
-                .verify(&archive, None, &t, &CancelToken::new())
-                .is_err(),
-            "{ext}"
-        );
+        assert!(packed(&sources, &archive).is_err(), "{ext}");
     }
 }

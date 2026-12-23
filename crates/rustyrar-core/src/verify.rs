@@ -26,6 +26,17 @@ struct Source {
     complete: bool,
 }
 
+/// What the check says about one input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputState {
+    /// Completely in the archive and unchanged since the scan.
+    Packed,
+    /// The same, but the archive itself lies in this folder, so it must not be removed.
+    PackedAround,
+    /// Changed since the scan, or something in it was skipped.
+    Incomplete,
+}
+
 /// The state of the files to pack, taken before packing starts.
 pub struct Sources {
     sources: Vec<Source>,
@@ -65,15 +76,14 @@ impl Sources {
         })
     }
 
-    /// Read the whole archive and check every checksum. Returns the inputs that are safely in
-    /// it: completely packed and unchanged since the scan.
+    /// Read the whole archive, check every checksum, and compare it with each input.
     pub fn verify(
         &self,
         archive: &Path,
         password: Option<&str>,
         tracker: &ProgressTracker,
         cancel: &CancelToken,
-    ) -> Result<Vec<PathBuf>, RustyRarError> {
+    ) -> Result<Vec<(PathBuf, InputState)>, RustyRarError> {
         let all = || self.sources.iter().flat_map(|s| &s.files);
         let count = all().filter(|f| !f.is_dir).count() as u64;
         tracker.restart(count, all().map(|f| f.size).sum());
@@ -103,7 +113,7 @@ impl Sources {
             .collect();
         let output = fs::canonicalize(archive).or_else(|_| fs::canonicalize(&self.output))?;
 
-        let safe = |source: &&Source| {
+        let state = |source: &Source| {
             let packed = |f: &SourceFile| {
                 let expected = (f.is_dir, if f.is_dir { 0 } else { f.size });
                 !twice.contains(f.archive_path.as_str())
@@ -111,17 +121,22 @@ impl Sources {
                         .get(f.archive_path.as_str())
                         .is_some_and(|&(dir, size)| (dir, if dir { 0 } else { size }) == expected)
             };
-            source.complete
+            let complete = source.complete
                 && source.files.iter().all(packed)
-                && fs::canonicalize(&source.path).is_ok_and(|p| !output.starts_with(p))
                 && scan(&source.path, &self.output)
-                    .is_ok_and(|now| now.complete && now.files == source.files)
+                    .is_ok_and(|now| now.complete && now.files == source.files);
+            if !complete {
+                InputState::Incomplete
+            } else if fs::canonicalize(&source.path).is_ok_and(|p| !output.starts_with(p)) {
+                InputState::Packed
+            } else {
+                InputState::PackedAround
+            }
         };
         Ok(self
             .sources
             .iter()
-            .filter(safe)
-            .map(|s| s.path.clone())
+            .map(|s| (s.path.clone(), state(s)))
             .collect())
     }
 }

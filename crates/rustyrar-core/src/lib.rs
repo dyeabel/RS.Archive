@@ -25,8 +25,8 @@ pub use ops::{
 pub use output::unique_path;
 pub use progress::{CancelToken, ProgressEvent, ProgressTracker};
 pub use security::{normalize_archive_entry_path, sanitize_extract_path};
-pub use verify::Sources;
-pub use volumes::first_volume;
+pub use verify::{InputState, Sources};
+pub use volumes::{first_volume, volume_paths};
 
 #[derive(Debug, Error)]
 pub enum RustyRarError {

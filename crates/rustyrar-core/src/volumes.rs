@@ -142,6 +142,15 @@ impl Seek for ArchiveFile {
     }
 }
 
+/// Whether `path` is a part of the split archive `target`.
+pub(crate) fn is_part_of(path: &Path, target: &Path) -> bool {
+    let folder = |p: &Path| fs::canonicalize(p.parent().filter(|d| !d.as_os_str().is_empty())?).ok();
+    set_name(path).is_some_and(|(whole, _)| {
+        whole.file_name() == target.file_name()
+            && std::path::absolute(target).ok().and_then(|t| folder(&t)) == folder(&whole)
+    })
+}
+
 /// Whether any numbered part of `target` exists, including ones left over from an older set.
 pub(crate) fn any_part_exists(target: &Path) -> Option<PathBuf> {
     let name = target.file_name()?.to_string_lossy().to_lowercase();

@@ -36,7 +36,8 @@ jobs:
           "VERSION=$version" >> $env:GITHUB_ENV
 
       - run: cargo test --locked -p rustyrar-core -p rustyrar-cli
-      - run: cargo test --locked --manifest-path $env:NATIVE
+      # Includes the test that uses the Recycle Bin.
+      - run: cargo test --locked --manifest-path $env:NATIVE -- --include-ignored
       - run: cargo build --release --locked -p rustyrar-cli
       - run: cargo build --release --locked --manifest-path $env:NATIVE
 
@@ -64,6 +65,24 @@ jobs:
             size       = $zip.Length
           } | ConvertTo-Json | Set-Content out\windows-x64-portable.json
           Get-Content out\windows-x64-portable.json
+
+      - name: Install and uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Start-Setup($file, $setupArgs) {
+            $p = Start-Process $file $setupArgs -PassThru -Wait
+            if ($p.ExitCode) { throw "$file failed: $($p.ExitCode)" }
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\RustyRAR"
+          $class = 'HKCU:\Software\Classes\RustyRAR.Archive'
+          Start-Setup (Get-Item out\*-setup.exe).FullName '/S'
+          $command = (Get-ItemProperty "$class\shell\open\command").'(default)'
+          if ($command -ne "`"$dir\rustyrar-desktop.exe`" `"%1`"") { throw "Wrong command: $command" }
+          & "$dir\rustyrar.exe" --version
+          # _?= keeps the uninstaller in place, so that this step waits for it.
+          Start-Setup "$dir\Uninstall.exe" "/S _?=$dir"
+          $left = $class, 'HKCU:\Software\RustyRAR', "$dir\rustyrar-desktop.exe" | Where-Object { Test-Path $_ }
+          if ($left) { throw "Left behind: $left" }
 
       - name: Checksums
         run: |

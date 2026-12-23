@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use rustyrar_core::{
     ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
-    ExtractOptions, ExtractTarget, OperationSummary, ProgressTracker, Sources, create_archive,
+    ExtractOptions, ExtractTarget, InputState, OperationSummary, ProgressTracker, Sources, create_archive,
     detect_by_extension, edit_archive, extract_archive, list_archive, preview_entry, test_archive,
 };
 use std::io::{self, Write};
@@ -260,16 +260,21 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             print_summary("Created", &summary);
             if let Some(sources) = sources {
                 let password = opts.password.as_deref();
-                let safe = sources.verify(&summary.output_path, password, &tracker, cancel)?;
+                let states = sources.verify(&summary.output_path, password, &tracker, cancel)?;
                 eprintln!();
-                for input in opts.inputs.iter().filter(|i| !safe.contains(i)) {
-                    eprintln!(
-                        "warning: '{}' changed while it was packed, or was not packed completely",
-                        input.display()
-                    );
+                let mut good = 0;
+                for (input, state) in &states {
+                    if *state == InputState::Incomplete {
+                        eprintln!(
+                            "warning: '{}' changed while it was packed, or was not packed completely",
+                            input.display()
+                        );
+                    } else {
+                        good += 1;
+                    }
                 }
-                println!("Verified {} of {} inputs", safe.len(), opts.inputs.len());
-                if safe.len() != opts.inputs.len() {
+                println!("Verified {good} of {} inputs", states.len());
+                if good != states.len() {
                     return Err("not every input is safely in the archive".into());
                 }
             }

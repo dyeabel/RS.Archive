@@ -54,24 +54,28 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 
 - **Clean, non-freezing UI.** Compression, extraction, previews, and integrity checks run off the UI thread with instant **Pause / Resume** and cooperative **Cancel**.
 - **Built-in updates.** RustyRAR downloads a new version in the background and installs it when you click **Restart to Update**. If the installation fails, the previous version stays. You can turn automatic downloads off in **Settings**.
+- **Edit archives in place.** Add, delete, rename, and move entries in ZIP, 7Z, and TAR archives without repacking them by hand. The changed archive is checked before it replaces the original.
+- **Split archives.** Cut ZIP and 7Z archives into parts for e-mail or FAT32 (`name.zip.001`, `name.zip.002`, ...). Open any part to work with the whole archive; 7-Zip reads them too.
+- **Checked after packing.** New archives are read back and compared with the files. If you want, the originals then go to the Recycle Bin, and only those that are safely in the archive.
+- **Several archives at once.** Drop them on the window: each is extracted into a new folder, and failed ones can be tried again.
 - **Supported archives only.** The disk browser hides unrelated files (images, videos, etc.) so folders stay focused on archives you can open and extract.
 - **Quick Look preview.** Inspect text, source code, images, or binary hex dumps right inside an archive before extracting.
-- **Drag and drop both ways.** Drop archives to open them, drop files/folders to compress them, or drag selected archive entries straight out to Windows Explorer.
+- **Drag and drop both ways.** Drop archives to open them, drop files or folders to compress them or add them to the open archive, or drag selected entries straight out to Windows Explorer.
 - **Zip-Slip protection.** Every extracted path is strictly sanitized against `..`, drive letters, UNC paths, NUL bytes, Windows reserved device names, and escaping symlinks.
-- **Native Windows shell integration.** Reversible per-user (HKCU) right-click menu entries (**Open with RustyRAR**, **Extract Here**, **Extract to Folder**, **Compress with RustyRAR**) plus registration inside Windows' native **Open with...** dialog.
+- **Native Windows shell integration.** Reversible per-user (HKCU) right-click menu entries (**Open with RustyRAR**, **Extract Here**, **Extract to Folder**, **Compress with RustyRAR**) plus registration inside Windows' native **Open with...** dialog. **Settings → Open by double click...** makes RustyRAR the default app for archives.
 
 ## Supported Formats
 
-| Format | Browse & Preview | Extract | Create | AES-256 Encryption |
-| --- | :---: | :---: | :---: | :---: |
-| `.zip` | Yes | Yes | Yes | Create & Extract |
-| `.7z` | Yes | Yes | Yes | Create & Extract |
-| `.rar` | Yes | Yes | Extract-only* | Extract |
-| `.tar` | Yes | Yes | Yes | - |
-| `.tar.gz` / `.tgz` | Yes | Yes | Yes | - |
-| `.tar.zst` / `.tzst` | Yes | Yes | Yes | - |
-| `.gz` | Yes | Yes | Yes | - |
-| `.zst` | Yes | Yes | Yes | - |
+| Format | Browse & Preview | Extract | Create | Edit | AES-256 Encryption |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `.zip` | Yes | Yes | Yes | Yes | Create & Extract |
+| `.7z` | Yes | Yes | Yes | Yes | Create & Extract |
+| `.rar` | Yes | Yes | Extract-only* | - | Extract |
+| `.tar` | Yes | Yes | Yes | Yes | - |
+| `.tar.gz` / `.tgz` | Yes | Yes | Yes | Yes | - |
+| `.tar.zst` / `.tzst` | Yes | Yes | Yes | Yes | - |
+| `.gz` | Yes | Yes | Yes | - | - |
+| `.zst` | Yes | Yes | Yes | - | - |
 
 <sub>*RAR creation uses a proprietary format; use `.7z` or `.zip` when creating archives.</sub>
 
@@ -88,6 +92,10 @@ rustyrar.exe create backup.zip .\folder --level maximum --password "secret"
 rustyrar.exe extract bundle.7z --to-folder
 rustyrar.exe extract bundle.rar --here
 rustyrar.exe test bundle.zip
+rustyrar.exe create backup.7z .\folder --volume-size 25M --verify
+rustyrar.exe add bundle.zip .\notes.txt --folder docs
+rustyrar.exe rename bundle.zip docs/notes.txt docs/readme.txt
+rustyrar.exe delete bundle.zip docs/old
 ```
 
 ## Workspace Layout
@@ -97,7 +105,7 @@ crates/rustyrar-core   Standalone Rust archive, encryption & security engine
 crates/rustyrar-cli    Standalone command-line tool (rustyrar.exe)
 crates/rustyrar-native Native GUI in egui (the released rustyrar-desktop.exe)
 desktop/               Alternative GUI: Tauri v2 + React + TypeScript + Tailwind + shadcn/ui + GSAP GUI
-scripts/               NSIS Windows installer & HKCU context menu scripts
+scripts/               NSIS Windows installer & Linux desktop entry
 design-system/         Color, spacing, and typography tokens
 docs/                  Brand guidelines
 ```

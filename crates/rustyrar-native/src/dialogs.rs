@@ -3,15 +3,17 @@
 use rfd::FileDialog;
 use std::path::PathBuf;
 
-pub fn open_archive_dialog() -> Option<PathBuf> {
+/// Several archives are extracted together.
+pub fn open_archives_dialog() -> Vec<PathBuf> {
     FileDialog::new()
         .set_title("Open Archive — RustyRAR")
         .add_filter(
             "Archives",
-            &["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "tzst"],
+            &["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "tzst", "001"],
         )
         .add_filter("All files", &["*"])
-        .pick_file()
+        .pick_files()
+        .unwrap_or_default()
 }
 
 pub fn pick_files_dialog() -> Vec<PathBuf> {
