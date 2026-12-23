@@ -158,7 +158,7 @@ The alternative Tauri GUI in `desktop/` also needs Node.js: run `npm ci` and `np
 
 Each release contains `windows-x64-portable.json` with the version, the address of the portable ZIP, and its SHA-256 hash. The app reads this file from the latest release over HTTPS and installs the ZIP only when the hash matches. The files are not signed, so anyone who can publish releases here can update every installed copy. Protect the GitHub account with two-factor authentication.
 
-To rehearse an update, set `RUSTYRAR_UPDATE_FEED` to the address of your own feed file. Only debug builds read it.
+To rehearse an update, set `RUSTYRAR_UPDATE_FEED` to a feed file on `http://127.0.0.1:<port>`. Only debug builds read it, and they accept no other address.
 
 ## Privacy
 

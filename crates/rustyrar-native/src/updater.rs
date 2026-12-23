@@ -4,6 +4,7 @@
 use serde::Serialize;
 use std::process::{Command, Stdio};
 
+/// The only place updates come from.
 const RELEASES_URL: &str = "https://github.com/dyeabel/Rustyrar/releases";
 const FEED: &str = "windows-x64-portable.json";
 
@@ -38,13 +39,16 @@ fn parse_version(raw: &str) -> Option<[u64; 3]> {
     parts.try_into().ok()
 }
 
-/// Where to look. Debug builds can be pointed at a local server to rehearse an update.
+/// Debug builds may rehearse an update from a server on this computer, never from elsewhere.
+fn is_rehearsal(url: &str) -> bool {
+    cfg!(debug_assertions) && url.starts_with("http://127.0.0.1:")
+}
+
 fn feed_url() -> String {
-    #[cfg(debug_assertions)]
-    if let Ok(url) = std::env::var("RUSTYRAR_UPDATE_FEED") {
-        return url;
-    }
-    format!("{RELEASES_URL}/latest/download/{FEED}")
+    std::env::var("RUSTYRAR_UPDATE_FEED")
+        .ok()
+        .filter(|url| is_rehearsal(url))
+        .unwrap_or_else(|| format!("{RELEASES_URL}/latest/download/{FEED}"))
 }
 
 pub fn curl() -> Command {
@@ -118,8 +122,7 @@ fn parse_feed(body: &str, current: &str) -> Result<UpdateInfo, String> {
     }
 
     let url = feed["url"].as_str().unwrap_or_default();
-    let expected = format!("{RELEASES_URL}/download/v{version}/");
-    if !url.starts_with(&expected) && !cfg!(debug_assertions) {
+    if !url.starts_with(&format!("{RELEASES_URL}/download/v{version}/")) && !is_rehearsal(url) {
         return Err("invalid update feed: the package is not in our release".to_owned());
     }
     let sha256 = feed["sha256hash"]
@@ -184,5 +187,22 @@ mod tests {
         ] {
             assert!(parse_feed(body, "0.4.0").is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn packages_from_elsewhere_are_refused() {
+        let ours = feed("1.0.0", &"ab".repeat(32));
+        for elsewhere in [
+            "https://github.com/Sujalx77/Rustyrar/releases",
+            "https://github.com/dyeabel/Rustyrar-x/releases",
+            "https://github.com.evil.example/dyeabel/Rustyrar/releases",
+            "http://github.com/dyeabel/Rustyrar/releases",
+            "http://127.0.0.1.evil.example/releases",
+            "",
+        ] {
+            let body = ours.replace(RELEASES_URL, elsewhere);
+            assert!(parse_feed(&body, "0.4.0").is_err(), "{elsewhere}");
+        }
+        assert!(parse_feed(&ours, "0.4.0").is_ok());
     }
 }
