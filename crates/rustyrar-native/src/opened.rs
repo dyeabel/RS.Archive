@@ -41,6 +41,10 @@ pub struct OpenedFile {
     /// Save without asking.
     auto: bool,
     error: Option<String>,
+    /// An archive that is on the screen, or an outer one of it. Questions wait until it is left.
+    shown: bool,
+    /// Opened in this window only, not in another program.
+    inside: bool,
     _temp: TempDir,
 }
 
@@ -58,8 +62,39 @@ impl OpenedFile {
             changed: false,
             auto: false,
             error: None,
+            shown: false,
+            inside: false,
             _temp: unpacked.temp,
         }
+    }
+
+    /// An archive in the archive, for this window.
+    pub fn shown(archive: PathBuf, password: Option<String>, editable: bool, entry: String, unpacked: Unpacked) -> Self {
+        Self {
+            shown: true,
+            inside: true,
+            ..Self::new(archive, password, editable, entry, unpacked)
+        }
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    pub fn is_shown_at(&self, file: &Path) -> bool {
+        self.shown && self.file == file
+    }
+
+    /// Whether it was unpacked from this archive.
+    pub fn is_from(&self, archive: &Path) -> bool {
+        self.archive == archive
+    }
+
+    /// The archive is left. Returns whether it has changes to ask about.
+    pub fn hide(&mut self) -> bool {
+        self.shown = false;
+        self.changed = self.unsaved();
+        self.changed
     }
 
     /// A change counts once the file has stayed the same between two looks, so that a program
@@ -77,7 +112,7 @@ impl OpenedFile {
 
     /// Whether there is a question about the file on the screen.
     pub fn asks(&self) -> bool {
-        self.changed && (!self.auto || !self.editable || self.error.is_some())
+        self.changed && !self.shown && (!self.auto || !self.editable || self.error.is_some())
     }
 
     /// Whether closing RustyRAR could lose something. Pictures and the like are only looked at.
@@ -87,7 +122,7 @@ impl OpenedFile {
             "mp4", "mkv", "avi", "mov",
         ];
         let ext = self.file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        self.unsaved() || (self.editable && !VIEWED.contains(&&*ext))
+        self.unsaved() || (!self.inside && self.editable && !VIEWED.contains(&&*ext))
     }
 
     fn name(&self) -> String {
@@ -113,7 +148,7 @@ pub fn unpack(archive: &Path, entry: &str, env: &JobEnv) -> Result<Unpacked, Rus
         target: ExtractTarget::Custom(temp.path().to_path_buf()),
         password: env.password.clone(),
         selected_entries: vec![entry.to_owned()],
-        overwrite: false,
+        existing: OnExisting::Fail,
         max_output_bytes: None,
     };
     extract_archive(&opts, 0, &env.tracker(), &env.cancel)?;
@@ -127,16 +162,7 @@ pub fn unpack(archive: &Path, entry: &str, env: &JobEnv) -> Result<Unpacked, Rus
 /// Start the program. It runs on another thread, because Windows may show windows of its own.
 pub fn launch(file: PathBuf, with: OpenWith, editor: String, shared: Arc<Mutex<SharedState>>, ctx: egui::Context) {
     thread::spawn(move || {
-        let result = if with == OpenWith::Default && detect_by_extension(&file).is_ok() {
-            // An archive in the archive gets a window of this program.
-            std::env::current_exe()
-                .and_then(|exe| std::process::Command::new(exe).arg(&file).spawn())
-                .map(drop)
-                .map_err(|e| e.to_string())
-        } else {
-            open(&file, with, editor.trim())
-        };
-        if let Err(e) = result {
+        if let Err(e) = open(&file, with, editor.trim()) {
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let text = format!("Cannot open {name}: {e}");
             shared.lock().unwrap().events.push(Event::LaunchFailed(text));
@@ -197,7 +223,7 @@ impl RustyRarApp {
             let attention = egui::UserAttentionType::Informational;
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
         }
-        let ready = |f: &OpenedFile| f.changed && f.auto && f.editable && f.error.is_none();
+        let ready = |f: &OpenedFile| f.changed && !f.shown && f.auto && f.editable && f.error.is_none();
         if let Some(index) = self.opened.iter().position(ready) {
             if !busy && self.prompt.is_none() {
                 self.save_back(index);
@@ -261,7 +287,7 @@ impl RustyRarApp {
             if let Some(e) = &file.error {
                 theme::note(ui, icon::WARNING_CIRCLE, theme::palette(ui).error, &format!("It was not saved: {e}"));
             }
-            if file.editable {
+            if file.editable && !file.inside {
                 theme::switch_row(ui, "Save later changes without asking", "Only for this file", &mut file.auto);
             }
             theme::footer(ui, |ui| {
@@ -297,7 +323,12 @@ impl RustyRarApp {
 
     /// Closing would cut other programs off from the archive, so ask first.
     pub fn draw_closing(&mut self, ctx: &egui::Context) -> bool {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.opened.iter().any(OpenedFile::matters) {
+        let closing = ctx.input(|i| i.viewport().close_requested()) && !self.closing;
+        if closing && !self.shared.lock().unwrap().busy && self.leave_before_closing() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return false;
+        }
+        if closing && self.opened.iter().any(OpenedFile::matters) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask_close = true;
         }
@@ -392,5 +423,15 @@ mod tests {
         let again = unpack(&archive, "d/a.txt", &env).unwrap();
         assert_eq!(std::fs::read(&again.file).unwrap(), b"new text");
         assert!(unpack(&archive, "d", &env).is_err(), "a folder is not a file");
+
+        // An archive in this window is asked about only after it is left.
+        let path = again.file.clone();
+        let mut inner = OpenedFile::shown(archive.clone(), None, true, "d/a.txt".into(), again);
+        assert!(inner.is_shown_at(&path) && inner.is_from(&archive) && !inner.matters());
+        write(&path, "changed inside");
+        inner.look();
+        inner.look();
+        assert!(!inner.asks() && inner.matters());
+        assert!(inner.hide() && inner.asks());
     }
 }

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use rustyrar_core::{
     ArchiveEdit, ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, EditOptions,
-    ExtractOptions, ExtractTarget, InputState, OperationSummary, ProgressTracker, Sources, create_archive,
+    ExtractOptions, ExtractTarget, InputState, OnExisting, OperationSummary, ProgressTracker, Sources, create_archive,
     detect_by_extension, edit_archive, extract_archive, list_archive, preview_entry, test_archive,
 };
 use std::io::{self, Write};
@@ -31,8 +31,14 @@ enum CliFormat {
     TarGz,
     #[value(name = "tar-zst", alias = "tzst")]
     TarZst,
+    #[value(name = "tar-xz", alias = "txz")]
+    TarXz,
+    #[value(name = "tar-bz2", alias = "tbz2")]
+    TarBz2,
     Gz,
     Zst,
+    Xz,
+    Bz2,
 }
 
 impl From<CliFormat> for ArchiveFormat {
@@ -43,8 +49,12 @@ impl From<CliFormat> for ArchiveFormat {
             CliFormat::Tar => ArchiveFormat::Tar,
             CliFormat::TarGz => ArchiveFormat::TarGz,
             CliFormat::TarZst => ArchiveFormat::TarZst,
+            CliFormat::TarXz => ArchiveFormat::TarXz,
+            CliFormat::TarBz2 => ArchiveFormat::TarBz2,
             CliFormat::Gz => ArchiveFormat::Gz,
             CliFormat::Zst => ArchiveFormat::Zst,
+            CliFormat::Xz => ArchiveFormat::Xz,
+            CliFormat::Bz2 => ArchiveFormat::Bz2,
         }
     }
 }
@@ -78,7 +88,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Create a new archive (.zip, .7z, .tar, .tar.gz, .tar.zst, .gz, .zst)
+    /// Create a new archive (.zip, .7z, .tar, .tar.gz/.zst/.xz/.bz2, or one file as .gz, .zst, .xz, .bz2)
     Create {
         output: PathBuf,
         #[arg(required = true)]
@@ -101,7 +111,7 @@ enum Commands {
         #[arg(long)]
         verify: bool,
     },
-    /// Add files or folders to an existing .zip, .7z, .tar, .tar.gz, or .tar.zst archive
+    /// Add files or folders to an existing .zip, .7z, or .tar archive, also a compressed .tar
     Add {
         archive: PathBuf,
         #[arg(required = true)]
@@ -133,7 +143,7 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Extract an archive (.zip, .rar, .7z, .tar, .tar.gz, .gz, .zst)
+    /// Extract an archive (.zip, .rar, .7z, .tar, .gz, .zst, .xz, .bz2, and compressed .tar)
     Extract {
         archive: PathBuf,
         /// Extract directly beside the archive
@@ -150,8 +160,15 @@ enum Commands {
         entries: Vec<String>,
         #[arg(short, long)]
         password: Option<String>,
-        #[arg(long)]
+        /// Replace files that already exist
+        #[arg(long, conflicts_with_all = ["skip_existing", "keep_both"])]
         overwrite: bool,
+        /// Leave files that already exist alone and extract the others
+        #[arg(long, conflicts_with = "keep_both")]
+        skip_existing: bool,
+        /// Extract under a new name, such as "name (2).txt", where a file already exists
+        #[arg(long)]
+        keep_both: bool,
         #[arg(short = 'j', long, default_value_t = 0)]
         threads: usize,
         /// Stop after writing this many MB (0 = unlimited; default: archive-bomb guard)
@@ -320,6 +337,8 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             entries,
             password,
             overwrite,
+            skip_existing,
+            keep_both,
             threads,
             max_size,
         } => {
@@ -338,7 +357,15 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 target,
                 password,
                 selected_entries: entries,
-                overwrite,
+                existing: if overwrite {
+                    OnExisting::Replace
+                } else if skip_existing {
+                    OnExisting::Skip
+                } else if keep_both {
+                    OnExisting::KeepBoth
+                } else {
+                    OnExisting::Fail
+                },
                 max_output_bytes: max_size.map(|mb| match mb {
                     0 => u64::MAX,
                     mb => mb.saturating_mul(1024 * 1024),

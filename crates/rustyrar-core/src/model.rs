@@ -11,8 +11,12 @@ pub enum ArchiveFormat {
     Tar,
     TarGz,
     TarZst,
+    TarXz,
+    TarBz2,
     Gz,
     Zst,
+    Xz,
+    Bz2,
 }
 
 impl ArchiveFormat {
@@ -25,8 +29,12 @@ impl ArchiveFormat {
             Self::Tar => "TAR",
             Self::TarGz => "TAR.GZ",
             Self::TarZst => "TAR.ZST",
+            Self::TarXz => "TAR.XZ",
+            Self::TarBz2 => "TAR.BZ2",
             Self::Gz => "GZ",
             Self::Zst => "ZST",
+            Self::Xz => "XZ",
+            Self::Bz2 => "BZ2",
         }
     }
 
@@ -39,17 +47,31 @@ impl ArchiveFormat {
             Self::Tar => "tar",
             Self::TarGz => "tar.gz",
             Self::TarZst => "tar.zst",
+            Self::TarXz => "tar.xz",
+            Self::TarBz2 => "tar.bz2",
             Self::Gz => "gz",
             Self::Zst => "zst",
+            Self::Xz => "xz",
+            Self::Bz2 => "bz2",
         }
     }
 
     /// Whether this format supports creating new archives in RustyRAR.
     pub fn supports_create(self) -> bool {
+        self != Self::Rar
+    }
+
+    /// A TAR archive, compressed or not.
+    pub fn is_tar(self) -> bool {
         matches!(
             self,
-            Self::Zip | Self::SevenZ | Self::Tar | Self::TarGz | Self::TarZst | Self::Zst | Self::Gz
+            Self::Tar | Self::TarGz | Self::TarZst | Self::TarXz | Self::TarBz2
         )
+    }
+
+    /// One compressed file without a list of contents.
+    pub fn is_single(self) -> bool {
+        matches!(self, Self::Gz | Self::Zst | Self::Xz | Self::Bz2)
     }
 
     /// Whether this format supports AES-256 password encryption on creation.
@@ -100,7 +122,15 @@ impl CompressionLevel {
         }
     }
 
-    /// Map level to LZMA2 preset level (0..=9) for 7z.
+    /// Map level to BZip2 block size (1..=9).
+    pub fn bzip2_level(self) -> u32 {
+        match self {
+            Self::Store | Self::Fast => 1,
+            Self::Normal | Self::Maximum => 9,
+        }
+    }
+
+    /// Map level to LZMA2 preset level (0..=9) for 7z and XZ.
     pub fn sevenz_level(self) -> u32 {
         match self {
             Self::Store => 0,
@@ -180,6 +210,20 @@ pub struct CreateOptions {
     pub part_size: Option<u64>,
 }
 
+/// What to do with a file that already exists where an entry is extracted to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnExisting {
+    /// Stop with an error before anything is written.
+    #[default]
+    Fail,
+    Replace,
+    /// Leave the file alone and do not extract the entry.
+    Skip,
+    /// Extract the entry under a new name.
+    KeepBoth,
+}
+
 /// Options for extracting an archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,7 +233,8 @@ pub struct ExtractOptions {
     pub password: Option<String>,
     /// Optional subset of normalized archive entry paths; empty means extract all.
     pub selected_entries: Vec<String>,
-    pub overwrite: bool,
+    #[serde(default)]
+    pub existing: OnExisting,
     /// Stop after writing this many bytes. `None` applies the archive-bomb guard,
     /// `Some(u64::MAX)` disables it.
     #[serde(default)]

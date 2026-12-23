@@ -1,7 +1,7 @@
 //! Regression tests for bugs that lost or damaged user data.
 
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
+    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget, OnExisting,
     OperationSummary, ProgressTracker, RustyRarError, create_archive, extract_archive,
     list_archive, preview_entry, test_archive, unique_path,
 };
@@ -12,12 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
-const TREE_FORMATS: [(ArchiveFormat, &str); 5] = [
+const TREE_FORMATS: [(ArchiveFormat, &str); 7] = [
     (ArchiveFormat::Zip, "zip"),
     (ArchiveFormat::SevenZ, "7z"),
     (ArchiveFormat::Tar, "tar"),
     (ArchiveFormat::TarGz, "tar.gz"),
     (ArchiveFormat::TarZst, "tar.zst"),
+    (ArchiveFormat::TarXz, "tar.xz"),
+    (ArchiveFormat::TarBz2, "tar.bz2"),
 ];
 
 fn create_opts(input: &Path, output: &Path, format: ArchiveFormat) -> CreateOptions {
@@ -43,7 +45,7 @@ fn extract_opts(archive: &Path, dest: &Path) -> ExtractOptions {
         target: ExtractTarget::Custom(dest.to_path_buf()),
         password: None,
         selected_entries: vec![],
-        overwrite: false,
+        existing: OnExisting::Fail,
         max_output_bytes: None,
     }
 }
@@ -119,7 +121,7 @@ fn wrong_password_keeps_the_existing_file() {
         fs::create_dir(&dest).unwrap();
         fs::write(dest.join("doc.txt"), "precious").unwrap();
         let mut x = extract_opts(&archive, &dest);
-        x.overwrite = true;
+        x.existing = OnExisting::Replace;
         x.password = Some("wrong".into());
         let err = extract(&x).unwrap_err();
         assert!(

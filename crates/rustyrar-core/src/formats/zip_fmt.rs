@@ -13,7 +13,7 @@ use crate::formats::{
     InputItem, build_listing, collect_input_items, make_entry, matches_selection,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, OnExisting, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::output::{ExtractSession, PendingArchive, Target, local_time, modified_of, zip_time};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
@@ -331,13 +331,13 @@ pub fn extract_zip(
     dest_dir: &Path,
     password: Option<&str>,
     selected: &[String],
-    overwrite: bool,
+    existing: OnExisting,
     threads: usize,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    let session = ExtractSession::new(archive_path, dest_dir, overwrite)?;
+    let session = ExtractSession::new(archive_path, dest_dir, existing)?;
 
     let mut index_archive = ZipArchive::new(BufReader::new(ArchiveFile::open(archive_path)?))?;
     // Keyed by destination: when a name is stored twice, only the last entry is extracted.
@@ -355,8 +355,7 @@ pub fn extract_zip(
             session.create_dir(&raw_name)?;
         } else if entry.is_symlink() {
             session.warn(format!("skipped symbolic link '{norm}'"));
-        } else {
-            let target = session.claim(&raw_name)?;
+        } else if let Some(target) = session.claim(&raw_name)? {
             files.insert(target.path.clone(), (i, target, entry.size()));
         }
     }

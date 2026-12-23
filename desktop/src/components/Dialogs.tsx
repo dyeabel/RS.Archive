@@ -62,6 +62,10 @@ const FORMAT_EXT: Record<ArchiveFormat, string> = {
   zst: "zst",
   tar: "tar",
   tar_zst: "tar.zst",
+  tar_xz: "tar.xz",
+  tar_bz2: "tar.bz2",
+  xz: "xz",
+  bz2: "bz2",
   gz: "gz",
   rar: "rar",
 };
@@ -104,7 +108,7 @@ export function CreateArchiveDialog({
       setPassword("");
     }
     if (outputPath) {
-      const stripped = outputPath.replace(/\.(zip|7z|tar\.gz|tar\.zst|tgz|tzst|tar|gz|zst)$/i, "");
+      const stripped = outputPath.replace(/\.(zip|7z|tar\.(gz|zst|xz|bz2)|tgz|tzst|txz|tbz2|tar|gz|zst|xz|bz2)$/i, "");
       setOutputPath(`${stripped}.${FORMAT_EXT[next]}`);
     }
   };
@@ -220,6 +224,8 @@ export function CreateArchiveDialog({
                       <SelectItem value="tar_gz">TAR + GZip (.tar.gz)</SelectItem>
                       <SelectItem value="zst">Zstandard (.zst)</SelectItem>
                       <SelectItem value="tar_zst">TAR + Zstd (.tar.zst)</SelectItem>
+                      <SelectItem value="tar_xz">TAR + XZ (.tar.xz)</SelectItem>
+                      <SelectItem value="tar_bz2">TAR + BZip2 (.tar.bz2)</SelectItem>
                       <SelectItem value="tar">TAR (.tar)</SelectItem>
                     </SelectGroup>
                   </SelectContent>

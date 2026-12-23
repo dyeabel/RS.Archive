@@ -1,11 +1,12 @@
 use std::io::Read;
 use std::path::Path;
 
+use crate::formats::stream_fmt;
 use crate::volumes::{ArchiveFile, set_name};
 use crate::{ArchiveFormat, RustyRarError};
 
 /// Detect archive format from magic bytes first, falling back to extension when needed.
-/// Distinguishes `.tar.gz`/`.tgz` vs single `.gz`, and `.tar.zst`/`.tzst` vs single `.zst`.
+/// Distinguishes `.tar.gz`/`.tgz` from a single `.gz`, and likewise for `.zst`, `.xz`, and `.bz2`.
 pub fn detect_format(path: &Path) -> Result<ArchiveFormat, RustyRarError> {
     if path.exists() {
         if let Ok(Some(fmt)) = detect_by_magic(path) {
@@ -25,11 +26,8 @@ pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> 
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        return Ok(ArchiveFormat::TarGz);
-    }
-    if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
-        return Ok(ArchiveFormat::TarZst);
+    if let Some((_, format)) = tar_suffix(&name) {
+        return Ok(format);
     }
 
     match path
@@ -44,6 +42,8 @@ pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> 
         Some("tar") => Ok(ArchiveFormat::Tar),
         Some("gz") => Ok(ArchiveFormat::Gz),
         Some("zst") | Some("zstd") => Ok(ArchiveFormat::Zst),
+        Some("xz") => Ok(ArchiveFormat::Xz),
+        Some("bz2") | Some("bzip2") => Ok(ArchiveFormat::Bz2),
         _ => Err(RustyRarError::UnsupportedFormat(
             path.display().to_string(),
         )),
@@ -75,30 +75,22 @@ fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, RustyRarError> 
         return Ok(Some(ArchiveFormat::Rar));
     }
 
-    // GZIP: 1F 8B -> check extension or inner tar header
-    if buf.starts_with(&[0x1F, 0x8B]) {
-        let lower = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || gzip_holds_tar(path) {
-            return Ok(Some(ArchiveFormat::TarGz));
-        }
-        return Ok(Some(ArchiveFormat::Gz));
-    }
-
-    // ZSTD: 28 B5 2F FD -> check extension or inner tar header
-    if buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        let lower = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") || zstd_holds_tar(path) {
-            return Ok(Some(ArchiveFormat::TarZst));
-        }
-        return Ok(Some(ArchiveFormat::Zst));
+    // Compressed streams; the name or the start of the content tells whether a TAR is inside.
+    let stream = if buf.starts_with(&[0x1F, 0x8B]) {
+        Some((ArchiveFormat::Gz, ArchiveFormat::TarGz))
+    } else if buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        Some((ArchiveFormat::Zst, ArchiveFormat::TarZst))
+    } else if buf.starts_with(b"\xFD7zXZ\0") {
+        Some((ArchiveFormat::Xz, ArchiveFormat::TarXz))
+    } else if is_bzip2(buf) {
+        Some((ArchiveFormat::Bz2, ArchiveFormat::TarBz2))
+    } else {
+        None
+    };
+    if let Some((single, tar)) = stream {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let named = tar_suffix(&name.to_ascii_lowercase()).is_some_and(|(_, f)| f == tar);
+        return Ok(Some(if named || holds_tar(path, single) { tar } else { single }));
     }
 
     // TAR: "ustar" at offset 257
@@ -109,24 +101,42 @@ fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, RustyRarError> 
     Ok(None)
 }
 
-fn gzip_holds_tar(path: &Path) -> bool {
-    let Ok(f) = ArchiveFile::open(path) else {
+/// "BZh", the block size, and the start of a block or of the end of an empty stream.
+fn is_bzip2(buf: &[u8]) -> bool {
+    buf.starts_with(b"BZh")
+        && buf.get(3).is_some_and(|n| (b'1'..=b'9').contains(n))
+        && buf.get(4..10).is_some_and(|magic| {
+            magic == [0x31, 0x41, 0x59, 0x26, 0x53, 0x59]
+                || magic == [0x17, 0x72, 0x45, 0x38, 0x50, 0x90]
+        })
+}
+
+fn holds_tar(path: &Path, format: ArchiveFormat) -> bool {
+    let Ok(mut decoder) = stream_fmt::open(path, format) else {
         return false;
     };
-    let mut decoder = flate2::read::GzDecoder::new(f);
     let mut inner = [0u8; 265];
     read_exact_prefix(&mut decoder, &mut inner) && &inner[257..262] == b"ustar"
 }
 
-fn zstd_holds_tar(path: &Path) -> bool {
-    let Ok(f) = ArchiveFile::open(path) else {
-        return false;
-    };
-    let Ok(mut decoder) = zstd::stream::read::Decoder::new(f) else {
-        return false;
-    };
-    let mut inner = [0u8; 265];
-    read_exact_prefix(&mut decoder, &mut inner) && &inner[257..262] == b"ustar"
+/// Endings of compressed TAR archives.
+const TAR_SUFFIXES: [(&str, ArchiveFormat); 9] = [
+    (".tar.gz", ArchiveFormat::TarGz),
+    (".tgz", ArchiveFormat::TarGz),
+    (".tar.zst", ArchiveFormat::TarZst),
+    (".tzst", ArchiveFormat::TarZst),
+    (".tar.xz", ArchiveFormat::TarXz),
+    (".txz", ArchiveFormat::TarXz),
+    (".tar.bz2", ArchiveFormat::TarBz2),
+    (".tbz2", ArchiveFormat::TarBz2),
+    (".tbz", ArchiveFormat::TarBz2),
+];
+
+/// The ending of a lower-case file name that stands for a compressed TAR archive.
+pub(crate) fn tar_suffix(name: &str) -> Option<(&'static str, ArchiveFormat)> {
+    TAR_SUFFIXES
+        .into_iter()
+        .find(|(suffix, _)| name.ends_with(suffix))
 }
 
 fn read_exact_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> bool {
@@ -151,8 +161,8 @@ pub fn archive_folder_stem(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("archive");
     let lower = name.to_ascii_lowercase();
-    for suffix in [".tar.gz", ".tar.zst", ".tgz", ".tzst", ".zip", ".7z", ".rar", ".tar", ".gz", ".zst"] {
-        if lower.ends_with(suffix) && name.len() > suffix.len() {
+    if let Some((suffix, _)) = tar_suffix(&lower) {
+        if name.len() > suffix.len() {
             return name[..name.len() - suffix.len()].to_owned();
         }
     }

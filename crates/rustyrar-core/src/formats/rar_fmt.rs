@@ -5,7 +5,7 @@ use unrar::Archive;
 
 use crate::RustyRarError;
 use crate::formats::{build_listing, make_entry, matches_selection};
-use crate::model::{ArchiveFormat, ArchiveListing, OperationSummary, PreviewContent, TestSummary};
+use crate::model::{ArchiveFormat, ArchiveListing, OnExisting, OperationSummary, PreviewContent, TestSummary};
 use crate::output::{ExtractSession, dos_time, format_time};
 use crate::preview::build_preview;
 use crate::progress::{CancelToken, ProgressTracker};
@@ -54,12 +54,12 @@ pub fn extract_rar(
     dest_dir: &Path,
     password: Option<&str>,
     selected: &[String],
-    overwrite: bool,
+    existing: OnExisting,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    let session = ExtractSession::new(archive_path, dest_dir, overwrite)?;
+    let session = ExtractSession::new(archive_path, dest_dir, existing)?;
 
     // Quick pass for totals when unencrypted headers are readable
     if let Ok(listing) = list_rar(archive_path, password) {
@@ -104,9 +104,13 @@ pub fn extract_rar(
             continue;
         }
 
+        let Some(target) = session.claim(&raw_name)? else {
+            cursor = header.skip().map_err(map_rar_error)?;
+            continue;
+        };
         let known_size = (unpacked_size < UNKNOWN_SIZE).then_some(unpacked_size);
         tracker.reserve_output(known_size.unwrap_or(0))?;
-        let mut out = session.create(session.claim(&raw_name)?)?;
+        let mut out = session.create(target)?;
         let written;
         if known_size.is_some_and(|s| s <= IN_MEMORY_MAX) {
             let (data, next) = header.read().map_err(|e| map_data_error(e, encrypted))?;

@@ -358,7 +358,7 @@ export function App() {
               target,
               password: null,
               selectedEntries: [],
-              overwrite: false,
+              existing: "fail",
             });
             setActiveJobId(jobId);
           } else if (startupAction.kind === "createZip") {
@@ -614,7 +614,7 @@ export function App() {
         target,
         password: overridePassword,
         selectedEntries: selected,
-        overwrite,
+        existing: overwrite ? "replace" : "fail",
       });
       setActiveJobId(jobId);
     } catch (err) {

@@ -136,7 +136,7 @@ fn extract_one(
         password,
         selected_entries: Vec::new(),
         // The folder is ours; only an earlier try can have left something in it.
-        overwrite: true,
+        existing: OnExisting::Replace,
         max_output_bytes: None,
     };
     let result = extract_archive(&opts, 0, tracker, cancel);
