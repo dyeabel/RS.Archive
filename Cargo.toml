@@ -1,17 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rustyrar-core",
-    "crates/rustyrar-cli",
+    "crates/rsarchive-core",
+    "crates/rsarchive-cli",
     "desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
-authors = ["Sujalx7"]
-repository = "https://github.com/dyeabel/Rustyrar"
+authors = ["dyeabel", "Sujalx7"]
+repository = "https://github.com/dyeabel/RS.Archive"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

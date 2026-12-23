@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "RustyRAR",
-  "version": "0.5.0",
-  "identifier": "dev.rustyrar.app",
+  "productName": "RS.Archive",
+  "version": "0.6.0",
+  "identifier": "io.github.dyeabel.rsarchive",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "withGlobalTauri": false,
     "windows": [
       {
-        "title": "RustyRAR",
+        "title": "RS.Archive",
         "width": 1240,
         "height": 800,
         "minWidth": 900,
@@ -30,7 +30,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "publisher": "Sujalx7",
+    "publisher": "dyeabel",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

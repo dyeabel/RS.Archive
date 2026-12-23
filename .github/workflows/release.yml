@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: write
     env:
-      NATIVE: crates/rustyrar-native/Cargo.toml
+      NATIVE: crates/rsarchive-native/Cargo.toml
     defaults:
       run:
         shell: pwsh
@@ -27,7 +27,7 @@ jobs:
       - name: Read and check the version
         run: |
           $ErrorActionPreference = 'Stop'
-          $ids = cargo pkgid -p rustyrar-core; $gui = cargo pkgid --manifest-path $env:NATIVE
+          $ids = cargo pkgid -p rsarchive-core; $gui = cargo pkgid --manifest-path $env:NATIVE
           $version = ($ids -split '[#@]')[-1]
           if (($gui -split '[#@]')[-1] -ne $version) { throw "GUI and core versions differ: $gui / $ids" }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
@@ -35,10 +35,10 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
 
-      - run: cargo test --locked -p rustyrar-core -p rustyrar-cli
+      - run: cargo test --locked -p rsarchive-core -p rsarchive-cli
       # Includes the tests that use the Recycle Bin and the menu of Explorer.
       - run: cargo test --locked --manifest-path $env:NATIVE -- --include-ignored
-      - run: cargo build --release --locked -p rustyrar-cli
+      - run: cargo build --release --locked -p rsarchive-cli
       - run: cargo build --release --locked --manifest-path $env:NATIVE
 
       - name: Package
@@ -48,42 +48,62 @@ jobs:
             $env:PATH += ';C:\Program Files (x86)\NSIS'
             if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
           }
-          $name = "RustyRAR-v$env:VERSION-windows-x64"
+          $name = "RS.Archive-v$env:VERSION-windows-x64"
           New-Item -ItemType Directory out, portable | Out-Null
           makensis /DAPP_VERSION=$env:VERSION "/DOUT_FILE=$pwd\out\$name-setup.exe" scripts\installer.nsi
           if ($LASTEXITCODE) { throw 'makensis failed' }
-          Copy-Item target\release\rustyrar.exe, crates\rustyrar-native\target\release\rustyrar-desktop.exe, README.md, LICENSE portable
+          Copy-Item target\release\rsarchive.exe, crates\rsarchive-native\target\release\rsarchive-desktop.exe, README.md, LICENSE portable
           # The empty data folder makes the unpacked copy portable: its settings stay in it.
           New-Item -ItemType Directory portable\data | Out-Null
           [IO.Compression.ZipFile]::CreateFromDirectory("$pwd\portable", "$pwd\out\$name-portable.zip")
-          # The app reads this feed from the latest release.
-          $zip = Get-Item "out\$name-portable.zip"
-          [ordered]@{
-            version    = $env:VERSION
-            url        = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/$($zip.Name)"
-            sha256hash = (Get-FileHash $zip).Hash.ToLower()
-            size       = $zip.Length
-          } | ConvertTo-Json | Set-Content out\windows-x64-portable.json
-          Get-Content out\windows-x64-portable.json
+          # Versions up to 0.5 were called RustyRAR and accept only a package with that program name
+          # from the old address of this repository.
+          $old = "RustyRAR-to-RS.Archive-v$env:VERSION-windows-x64"
+          Remove-Item portable\data
+          Rename-Item portable\rsarchive-desktop.exe rustyrar-desktop.exe
+          [IO.Compression.ZipFile]::CreateFromDirectory("$pwd\portable", "$pwd\out\$old.zip")
+          # The app reads its feed from the latest release.
+          function Write-Feed($feed, $repository, $file) {
+            $zip = Get-Item "out\$file"
+            [ordered]@{
+              version    = $env:VERSION
+              url        = "https://github.com/$repository/releases/download/v$env:VERSION/$($zip.Name)"
+              sha256hash = (Get-FileHash $zip).Hash.ToLower()
+              size       = $zip.Length
+            } | ConvertTo-Json | Set-Content "out\$feed"
+            Get-Content "out\$feed"
+          }
+          Write-Feed rsarchive-windows-x64.json $env:GITHUB_REPOSITORY "$name-portable.zip"
+          Write-Feed windows-x64-portable.json dyeabel/Rustyrar "$old.zip"
 
-      - name: Install and uninstall
+      - name: Install over the old name and uninstall
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           function Start-Setup($file, $setupArgs) {
             $p = Start-Process $file $setupArgs -PassThru -Wait
             if ($p.ExitCode) { throw "$file failed: $($p.ExitCode)" }
           }
-          $dir = "$env:LOCALAPPDATA\Programs\RustyRAR"
-          $class = 'HKCU:\Software\Classes\RustyRAR.Archive'
+          $dir = "$env:LOCALAPPDATA\Programs\RS.Archive"
+          $class = 'HKCU:\Software\Classes\RSArchive.File'
+          # The last version called RustyRAR has to make way.
+          gh release download v0.5.0 --repo $env:GITHUB_REPOSITORY --pattern '*-setup.exe' --dir old
+          Start-Setup (Get-Item old\*-setup.exe).FullName '/S'
+          $oldDir = "$env:LOCALAPPDATA\Programs\RustyRAR"
+          if (-not (Test-Path "$oldDir\rustyrar-desktop.exe")) { throw 'The old version was not installed' }
           Start-Setup (Get-Item out\*-setup.exe).FullName '/S'
+          $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $left = $oldDir, "$uninstall\RustyRAR", 'HKCU:\Software\RustyRAR' | Where-Object { Test-Path $_ }
+          if ($left) { throw "Left of the old version: $left" }
           $command = (Get-ItemProperty "$class\shell\open\command").'(default)'
-          if ($command -ne "`"$dir\rustyrar-desktop.exe`" `"%1`"") { throw "Wrong command: $command" }
-          $menu = 'HKCU:\Software\Classes\AllFilesystemObjects\shell\RustyRAR'
+          if ($command -ne "`"$dir\rsarchive-desktop.exe`" `"%1`"") { throw "Wrong command: $command" }
+          $menu = 'HKCU:\Software\Classes\AllFilesystemObjects\shell\RS.Archive'
           if (-not (Test-Path $menu)) { throw 'No Explorer menu' }
-          & "$dir\rustyrar.exe" --version
+          & "$dir\rsarchive.exe" --version
           # _?= keeps the uninstaller in place, so that this step waits for it.
           Start-Setup "$dir\Uninstall.exe" "/S _?=$dir"
-          $left = $class, $menu, 'HKCU:\Software\RustyRAR', "$dir\rustyrar-desktop.exe" | Where-Object { Test-Path $_ }
+          $left = $class, $menu, 'HKCU:\Software\RS.Archive', "$dir\rsarchive-desktop.exe" | Where-Object { Test-Path $_ }
           if ($left) { throw "Left behind: $left" }
 
       - name: Checksums
@@ -104,5 +124,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME (Get-ChildItem out).FullName --verify-tag --generate-notes --title "RustyRAR $env:VERSION"
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem out).FullName --verify-tag --generate-notes --title "RS.Archive $env:VERSION"
           exit $LASTEXITCODE

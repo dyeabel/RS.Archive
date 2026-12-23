@@ -184,14 +184,14 @@ export async function onJobProgress(
   handler: (payload: JobProgressPayload) => void,
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen<JobProgressPayload>("rustyrar://progress", (e) => handler(e.payload));
+  return listen<JobProgressPayload>("rsarchive://progress", (e) => handler(e.payload));
 }
 
 export async function onJobFinished(
   handler: (payload: JobFinishedPayload) => void,
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen<JobFinishedPayload>("rustyrar://job-done", (e) => handler(e.payload));
+  return listen<JobFinishedPayload>("rsarchive://job-done", (e) => handler(e.payload));
 }
 
 export async function onWindowFileDrop(

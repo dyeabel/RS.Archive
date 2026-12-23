@@ -1,0 +1,16 @@
+[package]
+name = "rsarchive-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rsarchive"
+path = "src/main.rs"
+
+[dependencies]
+rsarchive-core = { path = "../rsarchive-core" }
+clap.workspace = true
+serde_json.workspace = true

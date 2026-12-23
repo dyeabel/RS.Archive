@@ -3,7 +3,7 @@ import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { AlertCircle, CheckCircle2, FolderOpen, Maximize2, Minimize2, Minus, Pause, Play, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { RustyRarMark } from "@/components/FileIcons";
+import { AppMark } from "@/components/FileIcons";
 import { Progress } from "@/components/ui/primitives";
 import { basename, formatBytes, formatDurationHms, formatElapsed, formatSpeed } from "@/lib/format";
 import type { JobFinishedPayload, ProgressEvent } from "@/types/archive";
@@ -104,7 +104,7 @@ export function OperationCenter({
           className="flex items-center justify-between gap-2 border-b border-[var(--rr-line)] pb-2.5"
         >
           <div className="flex min-w-0 items-center gap-2" data-tauri-drag-region>
-            <RustyRarMark size={18} />
+            <AppMark size={18} />
             <span className="truncate text-[13px] font-semibold tracking-tight text-foreground" data-tauri-drag-region>
               {isRunning
                 ? windowTitle
@@ -114,7 +114,7 @@ export function OperationCenter({
                     ? `Cancelled — ${targetName}`
                     : lastOutcome
                       ? `Failed — ${targetName}`
-                      : "RustyRAR"}
+                      : "RS.Archive"}
             </span>
             {isRunning && isPaused ? (
               <span className="rounded-[var(--rr-r-4)] border border-[var(--rr-signal-line)] bg-[var(--rr-signal-wash)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--rr-signal)]">

@@ -2843,6 +2843,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsarchive-cli"
+version = "0.6.0"
+dependencies = [
+ "clap",
+ "rsarchive-core",
+ "serde_json",
+]
+
+[[package]]
+name = "rsarchive-core"
+version = "0.6.0"
+dependencies = [
+ "base64 0.22.1",
+ "bzip2",
+ "chrono",
+ "crc32fast",
+ "encoding_rs",
+ "flate2",
+ "lzma-rust2 0.27.0",
+ "lzxd",
+ "msi",
+ "rayon",
+ "serde",
+ "sevenz-rust2",
+ "sha1",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unrar",
+ "walkdir",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "rsarchive-desktop"
+version = "0.6.0"
+dependencies = [
+ "rsarchive-core",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-drag",
+ "tempfile",
+ "tokio",
+ "winreg 0.55.0",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2875,57 +2926,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "rustyrar-cli"
-version = "0.5.0"
-dependencies = [
- "clap",
- "rustyrar-core",
- "serde_json",
-]
-
-[[package]]
-name = "rustyrar-core"
-version = "0.5.0"
-dependencies = [
- "base64 0.22.1",
- "bzip2",
- "chrono",
- "crc32fast",
- "encoding_rs",
- "flate2",
- "lzma-rust2 0.27.0",
- "lzxd",
- "msi",
- "rayon",
- "serde",
- "sevenz-rust2",
- "sha1",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "unrar",
- "walkdir",
- "zip",
- "zstd",
-]
-
-[[package]]
-name = "rustyrar-desktop"
-version = "0.5.0"
-dependencies = [
- "rustyrar-core",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-drag",
- "tempfile",
- "tokio",
- "winreg 0.55.0",
-]
 
 [[package]]
 name = "same-file"

@@ -66,9 +66,9 @@ interface HistoryFrame {
   subPath?: string;
 }
 
-const RECENT_STORAGE_KEY = "rustyrar.recentArchives";
-const THEME_STORAGE_KEY = "rustyrar.theme";
-const DENSITY_STORAGE_KEY = "rustyrar.density";
+const RECENT_STORAGE_KEY = "rsarchive.recentArchives";
+const THEME_STORAGE_KEY = "rsarchive.theme";
+const DENSITY_STORAGE_KEY = "rsarchive.density";
 
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {

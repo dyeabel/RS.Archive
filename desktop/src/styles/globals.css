@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "../../../design-system/rustyrar/tokens.css";
+@import "../../../design-system/rsarchive/tokens.css";
 
 @theme inline {
   --color-background: var(--rr-frame);

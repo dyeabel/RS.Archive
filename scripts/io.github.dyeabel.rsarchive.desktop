@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RS.Archive
+GenericName=Archive Manager
+Exec=rsarchive-desktop %f
+Icon=io.github.dyeabel.rsarchive
+Terminal=false
+Categories=Utility;Archiving;
+MimeType=application/zip;application/vnd.rar;application/x-7z-compressed;application/x-tar;application/gzip;application/x-compressed-tar;application/zstd;application/x-zstd-compressed-tar;application/x-xz;application/x-xz-compressed-tar;application/x-bzip2;application/x-bzip2-compressed-tar;application/vnd.efi.iso;application/x-cd-image;application/vnd.ms-cab-compressed;application/x-ms-wim;

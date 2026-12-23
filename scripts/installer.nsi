@@ -1,25 +1,26 @@
-; RustyRAR Windows Installer (per-user NSIS script — no UAC required)
+; RS.Archive Windows Installer (per-user NSIS script — no UAC required)
 Unicode True
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.5.0"
+  !define APP_VERSION "0.6.0"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "..\target\release\RustyRAR-v${APP_VERSION}-windows-x64-setup.exe"
+  !define OUT_FILE "..\target\release\RS.Archive-v${APP_VERSION}-windows-x64-setup.exe"
 !endif
 
-!define APP_NAME "RustyRAR"
+!define APP_NAME "RS.Archive"
 !define APP_PUBLISHER "dyeabel"
-!define APP_URL "https://github.com/dyeabel/Rustyrar"
-!define APP_EXE "rustyrar-desktop.exe"
-!define UNINSTALL_REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyRAR"
+!define APP_URL "https://github.com/dyeabel/RS.Archive"
+!define APP_EXE "rsarchive-desktop.exe"
+!define OLD_UNINSTALL_REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyRAR"
+!define UNINSTALL_REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\RS.Archive"
 
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\RustyRAR"
+InstallDir "$LOCALAPPDATA\Programs\RS.Archive"
 InstallDirRegKey HKCU "${UNINSTALL_REG}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -47,9 +48,18 @@ Section "!${APP_NAME} (Core Application)" SecCore
   ; Ensure any previous running instance is closed cleanly before overwriting binaries
   nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
 
+  ; Up to version 0.5 the program was RustyRAR. Its uninstaller keeps the settings.
+  ReadRegStr $0 HKCU "${OLD_UNINSTALL_REG}" "InstallLocation"
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\Uninstall.exe"
+    ExecWait '"$0\Uninstall.exe" /S _?=$0'
+    Delete "$0\Uninstall.exe"
+    RMDir "$0"
+  ${EndIf}
+
   SetOutPath "$INSTDIR"
-  File "..\crates\rustyrar-native\target\release\rustyrar-desktop.exe"
-  File "..\target\release\rustyrar.exe"
+  File "..\crates\rsarchive-native\target\release\rsarchive-desktop.exe"
+  File "..\target\release\rsarchive.exe"
   File "..\README.md"
   File "..\LICENSE"
 
@@ -88,9 +98,9 @@ Section "Windows Explorer Integration" SecContext
   nsExec::ExecToLog '"$INSTDIR\${APP_EXE}" --register'
 SectionEnd
 
-LangString DESC_SecCore ${LANG_ENGLISH} "Installs RustyRAR Desktop and CLI to your user Programs folder and adds RustyRAR to the Start Menu."
+LangString DESC_SecCore ${LANG_ENGLISH} "Installs RS.Archive Desktop and CLI to your user Programs folder and adds RS.Archive to the Start Menu."
 LangString DESC_SecDesktop ${LANG_ENGLISH} "Creates a Desktop shortcut for quick access."
-LangString DESC_SecContext ${LANG_ENGLISH} "Adds a RustyRAR menu to the Windows Explorer right-click menu, for packing, extracting, and testing whole selections, and offers RustyRAR as an app for opening archives."
+LangString DESC_SecContext ${LANG_ENGLISH} "Adds a RS.Archive menu to the Windows Explorer right-click menu, for packing, extracting, and testing whole selections, and offers RS.Archive as an app for opening archives."
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} $(DESC_SecCore)
@@ -107,8 +117,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  Delete "$INSTDIR\rustyrar-desktop.exe"
-  Delete "$INSTDIR\rustyrar.exe"
+  Delete "$INSTDIR\rsarchive-desktop.exe"
+  Delete "$INSTDIR\rsarchive.exe"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
