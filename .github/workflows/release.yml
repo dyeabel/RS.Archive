@@ -1,0 +1,89 @@
+name: Release
+
+# A pushed tag publishes a release. A manual run only builds and keeps the files as an artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      NATIVE: crates/rustyrar-native/Cargo.toml
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Read and check the version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ids = cargo pkgid -p rustyrar-core; $gui = cargo pkgid --manifest-path $env:NATIVE
+          $version = ($ids -split '[#@]')[-1]
+          if (($gui -split '[#@]')[-1] -ne $version) { throw "GUI and core versions differ: $gui / $ids" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version"
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - run: cargo test --locked -p rustyrar-core -p rustyrar-cli
+      - run: cargo test --locked --manifest-path $env:NATIVE
+      - run: cargo build --release --locked -p rustyrar-cli
+      - run: cargo build --release --locked --manifest-path $env:NATIVE
+      # Built before the signing key is present, so that no build script can see the key.
+      - run: cargo build --locked --manifest-path $env:NATIVE --example release_key
+
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $env:PATH += ';C:\Program Files (x86)\NSIS'
+            if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
+          }
+          $name = "RustyRAR-v$env:VERSION-windows-x64"
+          New-Item -ItemType Directory out, portable | Out-Null
+          makensis /DAPP_VERSION=$env:VERSION "/DOUT_FILE=$pwd\out\$name-setup.exe" scripts\installer.nsi
+          if ($LASTEXITCODE) { throw 'makensis failed' }
+          Copy-Item target\release\rustyrar.exe, crates\rustyrar-native\target\release\rustyrar-desktop.exe, README.md, LICENSE portable
+          Compress-Archive portable\* "out\$name.zip"
+
+      - name: Sign
+        env:
+          UPDATE_SECRET_KEY: ${{ github.ref_type == 'tag' && secrets.UPDATE_SECRET_KEY || '' }}
+          UPDATE_KEY_PASSWORD: ${{ github.ref_type == 'tag' && secrets.UPDATE_KEY_PASSWORD || '' }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { 'Test build: not signed.'; exit 0 }
+          if (-not (Get-Content crates/rustyrar-native/src/update-key.pub)) {
+            '::warning::No update key is embedded. Users will have to download this release by hand.'; exit 0
+          }
+          & crates/rustyrar-native/target/debug/examples/release_key.exe sign "out/RustyRAR-v$env:VERSION-windows-x64-setup.exe" $env:VERSION
+          exit $LASTEXITCODE
+
+      - name: Checksums
+        run: |
+          $sums = Get-ChildItem out | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
+          $sums | Set-Content out/SHA256SUMS.txt
+          $sums
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64
+          path: out/
+          if-no-files-found: error
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem out).FullName --verify-tag --generate-notes --title "RustyRAR $env:VERSION"
+          exit $LASTEXITCODE

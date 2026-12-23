@@ -5,10 +5,12 @@
 <p align="center"><b>A fast, memory-safe archive manager for Windows and Linux.</b><br>
 Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
 
+<p align="center">Based on <a href="https://github.com/Sujalx77/Rustyrar">RustyRAR by Sujalx7</a>, continued here with fixes for data loss, crashes, and unsigned updates.</p>
+
 <p align="center">
-  <a href="https://github.com/Sujalx77/Rustyrar/releases/latest"><img src="https://img.shields.io/github/v/release/Sujalx77/Rustyrar?label=version&color=c2410c" alt="Latest release"></a>
-  <a href="https://github.com/Sujalx77/Rustyrar/releases"><img src="https://img.shields.io/github/downloads/Sujalx77/Rustyrar/total?label=downloads&color=c2410c" alt="Total downloads"></a>
-  <a href="https://github.com/Sujalx77/Rustyrar/stargazers"><img src="https://img.shields.io/github/stars/Sujalx77/Rustyrar?style=flat&label=stars&color=c2410c" alt="GitHub stars"></a>
+  <a href="https://github.com/dyeabel/Rustyrar/releases/latest"><img src="https://img.shields.io/github/v/release/dyeabel/Rustyrar?label=version&color=c2410c" alt="Latest release"></a>
+  <a href="https://github.com/dyeabel/Rustyrar/releases"><img src="https://img.shields.io/github/downloads/dyeabel/Rustyrar/total?label=downloads&color=c2410c" alt="Total downloads"></a>
+  <a href="https://github.com/dyeabel/Rustyrar/stargazers"><img src="https://img.shields.io/github/stars/dyeabel/Rustyrar?style=flat&label=stars&color=c2410c" alt="GitHub stars"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-c2410c" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/Rust-Tauri%20v2-c2410c" alt="Built with Rust and Tauri v2">
   <img src="https://img.shields.io/badge/license-MIT-c2410c" alt="MIT license">
@@ -22,19 +24,12 @@ Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
 
 ### Download
 
-| | Windows x64 |
-| --- | --- |
-| **Installer (Recommended)** | [RustyRAR-v0.3.1-windows-x64-setup.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64-setup.exe) |
-| **Portable Bundle** | [RustyRAR-v0.3.1-windows-x64.zip](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64.zip) |
-| **GUI Binary Only** | [rustyrar-desktop.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar-desktop.exe) |
-| **CLI Binary Only** | [rustyrar.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar.exe) |
-
-[All releases](https://github.com/Sujalx77/Rustyrar/releases) · [SHA-256 checksums](https://github.com/Sujalx77/Rustyrar/releases/latest/download/SHA256SUMS.txt)
+Get the installer or the portable ZIP from the **[latest release](https://github.com/dyeabel/Rustyrar/releases/latest)**.
 
 </div>
 
 > [!IMPORTANT]
-> RustyRAR is published only here on [GitHub Releases](https://github.com/Sujalx77/Rustyrar/releases). The installer runs per-user without requiring administrator privileges, adds Start Menu shortcuts, registers **"Open with RustyRAR"** in Windows Explorer, and supports **in-app one-click updates**.
+> RustyRAR is published only here on [GitHub Releases](https://github.com/dyeabel/Rustyrar/releases). The installer runs per-user without requiring administrator privileges, adds Start Menu shortcuts, registers **"Open with RustyRAR"** in Windows Explorer, and supports **in-app updates that are verified by a signature**.
 
 <table align="center">
   <tr>
@@ -100,7 +95,8 @@ rustyrar.exe test bundle.zip
 ```text
 crates/rustyrar-core   Standalone Rust archive, encryption & security engine
 crates/rustyrar-cli    Standalone command-line tool (rustyrar.exe)
-desktop/               Tauri v2 + React + TypeScript + Tailwind + shadcn/ui + GSAP GUI
+crates/rustyrar-native Native GUI in egui (the released rustyrar-desktop.exe)
+desktop/               Alternative GUI: Tauri v2 + React + TypeScript + Tailwind + shadcn/ui + GSAP GUI
 scripts/               NSIS Windows installer & HKCU context menu scripts
 design-system/         Color, spacing, and typography tokens
 docs/                  Brand guidelines
@@ -142,38 +138,44 @@ cargo test --locked -p rustyrar-core -p rustyrar-cli
 cargo test --release --locked --manifest-path crates/rustyrar-native/Cargo.toml --test linux -- --ignored
 ```
 
-### Windows (Tauri)
+### Windows
 
-Requires Windows 10/11, Rust (stable), Node.js, and optionally NSIS 3.x for the installer:
+Requires Windows 10/11, stable Rust with the MSVC toolchain, and NSIS 3.x for the installer:
 
 ```powershell
-cd desktop
-npm install
-npm run build
-cd ..
-cargo test --workspace
-cargo build --release -p rustyrar-cli -p rustyrar-desktop
+cargo test --locked -p rustyrar-core -p rustyrar-cli
+cargo build --release --locked -p rustyrar-cli
+cargo build --release --locked --manifest-path crates/rustyrar-native/Cargo.toml
 makensis scripts\installer.nsi
 ```
-## Star History
 
-<a href="https://www.star-history.com/?repos=sujalx77%2Frustyrar&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=sujalx77/rustyrar&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=sujalx77/rustyrar&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=sujalx77/rustyrar&type=date&legend=top-left" />
- </picture>
-</a>
+The alternative Tauri GUI in `desktop/` also needs Node.js: run `npm ci` and `npm run build` there, then `cargo build --release -p rustyrar-desktop`.
+
+## Releasing
+
+1. Set the new version in `Cargo.toml`, `crates/rustyrar-native/Cargo.toml`, `desktop/package.json`, `desktop/src-tauri/tauri.conf.json`, and `scripts/installer.nsi`.
+2. Push a tag such as `v0.4.0`. The **Release** workflow tests, builds, signs, and publishes it.
+
+The app installs an update only when it is signed with the key whose public half is in `crates/rustyrar-native/src/update-key.pub`. While that file is empty, the app only links to the release page. To create the key pair, run:
+
+```powershell
+$env:UPDATE_KEY_PASSWORD = Read-Host -MaskInput "Password for the signing key"
+cargo run --manifest-path crates/rustyrar-native/Cargo.toml --example release_key -- keygen C:\safe\place\rustyrar.key
+```
+
+Store the content of the key file as the repository secret `UPDATE_SECRET_KEY` and its password as `UPDATE_KEY_PASSWORD`. Back up both: without them, installed copies cannot be updated.
 
 ## Privacy
 
-RustyRAR runs 100% offline with zero accounts, analytics, or telemetry. It connects online only to check `github.com/Sujalx77/Rustyrar/releases/latest` for updates (and to download the official installer when you click **Update now**).
+RustyRAR runs 100% offline with zero accounts, analytics, or telemetry. It connects online only to check `github.com/dyeabel/Rustyrar/releases/latest` for updates (and to download the official installer when you click **Update now**).
 
 ## Acknowledgements
 
-UI structure, spacing rhythm, and surface tokens are inspired by [Arke](https://github.com/Koimsurai/Arke). Built with Rust, Tauri v2, React, Tailwind CSS, shadcn/ui, GSAP, `zip`, `flate2`, `tar`, `sevenz-rust`, `zstd`, `unrar`, and `rayon`.
+UI structure, spacing rhythm, and surface tokens are inspired by [Arke](https://github.com/Koimsurai/Arke). Built with Rust, Tauri v2, React, Tailwind CSS, shadcn/ui, GSAP, `zip`, `flate2`, `tar`, `sevenz-rust2`, `zstd`, `unrar`, and `rayon`.
 
 ## Author & License
 
-- **Author:** [Sujalx7](https://github.com/Sujalx77)
-- **License:** MIT
+- **Original author:** [Sujalx7](https://github.com/Sujalx77) — [Sujalx77/Rustyrar](https://github.com/Sujalx77/Rustyrar)
+- **This version:** [dyeabel](https://github.com/dyeabel)
+- **License:** MIT, see [LICENSE](LICENSE)
+- RAR extraction uses the UnRAR source by Alexander Roshal. Its license forbids using it to re-create the RAR compression algorithm.

@@ -1,14 +1,14 @@
 const INSTALL_TABS = {
   installer: {
-    cmd: 'iwr "https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\\RustyRAR-Setup.exe',
-    hint: 'Or download <a id="direct-installer" href="https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64-setup.exe">RustyRAR-v0.3.1-windows-x64-setup.exe</a> directly (8.3 MB, no admin needed) · <a href="https://github.com/Sujalx77/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
+    cmd: 'iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.4.0-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\\RustyRAR-Setup.exe',
+    hint: 'Or download <a id="direct-installer" href="https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.4.0-windows-x64-setup.exe">RustyRAR-v0.4.0-windows-x64-setup.exe</a> directly (8.3 MB, no admin needed) · <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
   },
   cli: {
-    cmd: 'iwr "https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar.exe" -OutFile rustyrar.exe; .\\rustyrar.exe --help',
+    cmd: 'iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/rustyrar.exe" -OutFile rustyrar.exe; .\\rustyrar.exe --help',
     hint: 'Standalone 10.9 MB terminal tool. No installer or WebView2 required. See <a href="#cli">CLI examples below</a>.',
   },
   source: {
-    cmd: "git clone https://github.com/Sujalx77/Rustyrar.git && cd Rustyrar/desktop && npm install && npm run build && cd .. && cargo build --release -p rustyrar-desktop",
+    cmd: "git clone https://github.com/dyeabel/Rustyrar.git && cd Rustyrar/desktop && npm install && npm run build && cd .. && cargo build --release -p rustyrar-desktop",
     hint: "Requires Rust stable, Node.js, and Windows 10/11. Run <code>cargo test --workspace</code> to verify.",
   },
 };
@@ -49,7 +49,7 @@ copyBtn.addEventListener("click", async () => {
 });
 
 // Gently hydrate latest release version & GitHub stars (falls back silently when offline)
-fetch("https://api.github.com/repos/Sujalx77/Rustyrar")
+fetch("https://api.github.com/repos/dyeabel/Rustyrar")
   .then((r) => (r.ok ? r.json() : null))
   .then((repo) => {
     if (!repo || typeof repo.stargazers_count !== "number") return;
@@ -61,7 +61,7 @@ fetch("https://api.github.com/repos/Sujalx77/Rustyrar")
   })
   .catch(() => {});
 
-fetch("https://api.github.com/repos/Sujalx77/Rustyrar/releases/latest")
+fetch("https://api.github.com/repos/dyeabel/Rustyrar/releases/latest")
   .then((r) => (r.ok ? r.json() : null))
   .then((rel) => {
     if (!rel || !rel.tag_name) return;

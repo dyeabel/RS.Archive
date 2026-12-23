@@ -5,15 +5,15 @@ Unicode True
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.4"
+  !define APP_VERSION "0.4.0"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\target\release\RustyRAR-v${APP_VERSION}-windows-x64-setup.exe"
 !endif
 
 !define APP_NAME "RustyRAR"
-!define APP_PUBLISHER "Sujalx7"
-!define APP_URL "https://github.com/Sujalx77/Rustyrar"
+!define APP_PUBLISHER "dyeabel"
+!define APP_URL "https://github.com/dyeabel/Rustyrar"
 !define APP_EXE "rustyrar-desktop.exe"
 !define UNINSTALL_REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyRAR"
 
@@ -48,9 +48,10 @@ Section "!${APP_NAME} (Core Application)" SecCore
   nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
 
   SetOutPath "$INSTDIR"
-  File "..\target\release\rustyrar-desktop.exe"
+  File "..\crates\rustyrar-native\target\release\rustyrar-desktop.exe"
   File "..\target\release\rustyrar.exe"
   File "..\README.md"
+  File "..\LICENSE"
 
   SetOutPath "$INSTDIR\scripts"
   File "install-context-menu.ps1"
@@ -113,6 +114,7 @@ Section "Uninstall"
   Delete "$INSTDIR\rustyrar-desktop.exe"
   Delete "$INSTDIR\rustyrar.exe"
   Delete "$INSTDIR\README.md"
+  Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$INSTDIR\scripts\install-context-menu.ps1"
   Delete "$INSTDIR\scripts\uninstall-context-menu.ps1"
