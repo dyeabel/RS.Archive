@@ -169,7 +169,7 @@ The alternative Tauri GUI in `desktop/` also needs Node.js: run `npm ci` and `np
 ## Releasing
 
 1. Set the new version in `Cargo.toml`, `crates/rustyrar-native/Cargo.toml`, `desktop/package.json`, `desktop/src-tauri/tauri.conf.json`, and `scripts/installer.nsi`.
-2. Push a tag such as `v0.4.0`. The **Release** workflow tests, builds, and publishes it.
+2. Push a tag such as `v0.5.0`. The **Release** workflow tests, builds, and publishes it.
 
 Each release contains `windows-x64-portable.json` with the version, the address of the portable ZIP, and its SHA-256 hash. The app reads this file from the latest release over HTTPS and installs the ZIP only when the hash matches. The files are not signed, so anyone who can publish releases here can update every installed copy. Protect the GitHub account with two-factor authentication.
 

@@ -1,7 +1,7 @@
 const INSTALL_TABS = {
   installer: {
-    cmd: 'iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.4.0-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\\RustyRAR-Setup.exe',
-    hint: 'Or download <a id="direct-installer" href="https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.4.0-windows-x64-setup.exe">RustyRAR-v0.4.0-windows-x64-setup.exe</a> directly (8.3 MB, no admin needed) · <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
+    cmd: 'iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\\RustyRAR-Setup.exe',
+    hint: 'Or download <a id="direct-installer" href="https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-setup.exe">RustyRAR-v0.5.0-windows-x64-setup.exe</a> directly (6.5 MB, no admin needed) · <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
   },
   cli: {
     cmd: 'iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/rustyrar.exe" -OutFile rustyrar.exe; .\\rustyrar.exe --help',

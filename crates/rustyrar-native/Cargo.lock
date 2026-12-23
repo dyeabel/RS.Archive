@@ -2504,7 +2504,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustyrar-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "bzip2",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "rustyrar-native"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "eframe",
