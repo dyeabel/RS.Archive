@@ -776,7 +776,8 @@ mod tests {
             frame(vec![]);
         }
         let menu = frame(vec![]).expect("the menu stays open");
-        assert!(screen.contains_rect(menu) && menu.height() > 500.0, "{menu:?}");
+        // Cut off at the mouse it would have 330 at most. Outside Windows it is two lines shorter.
+        assert!(screen.contains_rect(menu) && menu.height() > 400.0, "{menu:?}");
     }
 
     #[test]
