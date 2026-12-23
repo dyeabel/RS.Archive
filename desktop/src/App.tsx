@@ -360,7 +360,7 @@ export function App() {
               target,
               password: null,
               selectedEntries: [],
-              overwrite: true,
+              overwrite: false,
             });
             setActiveJobId(jobId);
           } else if (startupAction.kind === "createZip") {
@@ -586,7 +586,7 @@ export function App() {
 
   const runExtract = async (
     target: ExtractTarget,
-    overwrite = true,
+    overwrite = false,
     overridePassword: string | null = archivePassword,
     specificEntries?: string[],
     archivePathOverride?: string,
@@ -1051,7 +1051,8 @@ export function App() {
                 sourcePath: opts.outputPath,
                 destinationLabel: `${opts.inputs.length} item(s) · ${opts.format.toUpperCase()}`,
               });
-              const jobId = await startCreate(opts);
+              // The save dialog has already asked about replacing the file.
+              const jobId = await startCreate({ ...opts, overwrite: true });
               setActiveJobId(jobId);
             } catch (err) {
               pendingActionRef.current = null;

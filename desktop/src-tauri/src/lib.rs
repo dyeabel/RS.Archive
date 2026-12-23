@@ -1,4 +1,6 @@
 mod context_menu;
+/// The same file as in the native GUI, so that update security is fixed in one place.
+#[path = "../../../crates/rustyrar-native/src/updater.rs"]
 mod updater;
 
 use context_menu::ContextMenuStatus;
@@ -97,6 +99,7 @@ impl From<RustyRarError> for CommandError {
             RustyRarError::UnsafePath { .. } => "zip_slip_blocked",
             RustyRarError::Cancelled => "cancelled",
             RustyRarError::AlreadyExists(_) => "already_exists",
+            RustyRarError::SizeLimit(_) => "size_limit",
             _ => "operation_failed",
         };
         Self {
@@ -367,6 +370,7 @@ async fn prepare_drag_out_cmd(
             password,
             selected_entries: entries.clone(),
             overwrite: true,
+            max_output_bytes: None,
         };
         let tracker = ProgressTracker::noop("drag-extract");
         let cancel = CancelToken::new();

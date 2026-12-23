@@ -60,6 +60,7 @@ export interface CreateOptions {
   level: CompressionLevel;
   password: string | null;
   threads: number;
+  overwrite?: boolean;
 }
 
 export interface ProgressEvent {
@@ -88,6 +89,7 @@ export interface OperationSummary {
   bytesProcessed: number;
   elapsedMs: number;
   averageSpeedMbS: number;
+  warnings: string[];
 }
 
 export interface TestSummary {

@@ -1,5 +1,10 @@
+//! Update check and signed one-click update.
+//!
+//! An installer runs only after its minisign signature was verified with the public key built
+//! into this program. Without a key the user is sent to the release page instead.
+
 use serde::Serialize;
-use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 
 #[cfg(windows)]
@@ -8,8 +13,17 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const REPO_API_LATEST: &str = "https://api.github.com/repos/Sujalx77/Rustyrar/releases/latest";
-const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/Sujalx77/Rustyrar/";
+#[cfg(windows)]
+const REPO_API_LATEST: &str = "https://api.github.com/repos/dyeabel/Rustyrar/releases/latest";
+const RELEASES_URL: &str = "https://github.com/dyeabel/Rustyrar/releases";
+#[cfg(windows)]
+const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/dyeabel/Rustyrar/releases/download/";
+/// Base64 minisign public key, or empty while releases are not signed.
+#[cfg(any(windows, test))]
+const PUBLIC_KEY: &str = include_str!("update-key.pub");
+/// The signed comment of an installer is this text followed by its version.
+#[cfg(any(windows, test))]
+const COMMENT_PREFIX: &str = "RustyRAR ";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,18 +59,51 @@ fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+/// Check the signature, and that the signed version is newer than this one, so that an old
+/// vulnerable release cannot be passed off as an update.
+#[cfg(any(windows, test))]
+fn verify_installer(key: &str, data: &[u8], signature: &str, current: &str) -> Result<(), String> {
+    let key = minisign_verify::PublicKey::from_base64(key.trim())
+        .map_err(|e| format!("invalid update key: {e}"))?;
+    let signature = minisign_verify::Signature::decode(signature)
+        .map_err(|e| format!("invalid update signature: {e}"))?;
+    key.verify(data, &signature, false)
+        .map_err(|_| "the update is not signed by the RustyRAR maintainer".to_owned())?;
+    let version = signature
+        .trusted_comment()
+        .strip_prefix(COMMENT_PREFIX)
+        .unwrap_or_default();
+    if !is_newer(version, current) {
+        return Err(format!(
+            "the downloaded update '{version}' is not newer than {current}"
+        ));
+    }
+    Ok(())
+}
+
+/// Values go in as environment variables and never become part of the script text.
+#[cfg(windows)]
+fn powershell(script: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .envs(vars.iter().copied())
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 #[cfg(windows)]
 pub fn check_for_update() -> Result<UpdateInfo, String> {
-    let ps_script = format!(
-        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); \
-         $ProgressPreference='SilentlyContinue'; \
-         $r=Invoke-WebRequest -Uri '{REPO_API_LATEST}' -Headers @{{'User-Agent'='RustyRAR';'Accept'='application/vnd.github+json'}} -UseBasicParsing -TimeoutSec 12; \
-         [Console]::Out.Write($r.Content)"
-    );
-
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
-        .creation_flags(CREATE_NO_WINDOW)
+    // 404 means that no release has been published yet.
+    let script = "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); \
+         $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; \
+         try { \
+           $r=Invoke-WebRequest -Uri $env:RR_URL -Headers @{'User-Agent'='RustyRAR';'Accept'='application/vnd.github+json'} -UseBasicParsing -TimeoutSec 12; \
+           [Console]::Out.Write($r.Content) \
+         } catch { \
+           if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { [Console]::Out.Write('{}') } \
+           else { [Console]::Error.Write($_.Exception.Message); exit 1 } \
+         }";
+    let out = powershell(script, &[("RR_URL", REPO_API_LATEST.as_ref())])
         .output()
         .map_err(|e| format!("failed to launch update check: {e}"))?;
 
@@ -70,32 +117,34 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
     let json: serde_json::Value =
         serde_json::from_str(trimmed).map_err(|e| format!("invalid release metadata: {e}"))?;
 
-    let tag = json["tag_name"]
-        .as_str()
-        .ok_or_else(|| "release tag missing".to_owned())?;
-    let latest_version = tag.trim_start_matches('v').trim_start_matches('V').to_owned();
-    let release_url = json["html_url"]
-        .as_str()
-        .unwrap_or("https://github.com/Sujalx77/Rustyrar/releases")
+    // The JSON has no tag when there is no release: then this version is the latest one.
+    let tag = json["tag_name"].as_str().unwrap_or(current_version());
+    let latest_version = tag
+        .trim_start_matches('v')
+        .trim_start_matches('V')
         .to_owned();
+    let release_url = json["html_url"].as_str().unwrap_or(RELEASES_URL).to_owned();
     let notes = json["body"].as_str().unwrap_or("").trim().to_owned();
 
     let mut installer_url = None;
     let mut installer_name = None;
     let mut installer_size = None;
-    if let Some(assets) = json["assets"].as_array() {
-        for a in assets {
-            if let Some(name) = a["name"].as_str() {
-                let lower = name.to_lowercase();
-                if lower.ends_with("-setup.exe") && lower.contains("windows") {
-                    if let Some(url) = a["browser_download_url"].as_str() {
-                        installer_url = Some(url.to_owned());
-                        installer_name = Some(name.to_owned());
-                        installer_size = a["size"].as_u64();
-                        break;
-                    }
-                }
-            }
+    let assets = json["assets"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let asset = |wanted: &dyn Fn(&str) -> bool| {
+        assets
+            .iter()
+            .find(|a| a["name"].as_str().is_some_and(wanted))
+    };
+    let setup = asset(&|n| n.starts_with("RustyRAR-") && n.ends_with("-windows-x64-setup.exe"));
+    if let (Some(a), false) = (setup, PUBLIC_KEY.trim().is_empty()) {
+        let name = a["name"].as_str().unwrap_or_default();
+        if asset(&|n| n.strip_suffix(".minisig") == Some(name)).is_some() {
+            installer_url = a["browser_download_url"].as_str().map(str::to_owned);
+            installer_name = Some(name.to_owned());
+            installer_size = a["size"].as_u64();
         }
     }
 
@@ -120,7 +169,7 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
         current_version: current_version().to_owned(),
         latest_version: current_version().to_owned(),
         update_available: false,
-        release_url: "https://github.com/Sujalx77/Rustyrar/releases".to_owned(),
+        release_url: RELEASES_URL.to_owned(),
         notes: String::new(),
         installer_url: None,
         installer_name: None,
@@ -133,52 +182,61 @@ pub fn download_and_launch_installer(
     installer_url: &str,
     installer_name: &str,
 ) -> Result<(), String> {
-    if !installer_url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+    if PUBLIC_KEY.trim().is_empty() {
+        return Err("this build has no update key; download the update manually".to_owned());
+    }
+    if !installer_url.starts_with(ALLOWED_DOWNLOAD_PREFIX) || !installer_name.ends_with(".exe") {
         return Err("refusing to download update from untrusted URL".to_owned());
     }
-    let safe_name = PathBuf::from(installer_name)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| n.to_lowercase().ends_with(".exe"))
-        .ok_or_else(|| "invalid installer filename".to_owned())?;
 
-    let temp_path = std::env::temp_dir().join(&safe_name);
-    let temp_str = temp_path.to_string_lossy().replace('\'', "''");
-    let url_esc = installer_url.replace('\'', "''");
-
-    let dl_script = format!(
-        "$ProgressPreference='SilentlyContinue'; \
-         Invoke-WebRequest -Uri '{url_esc}' -OutFile '{temp_str}' -UseBasicParsing -TimeoutSec 180"
-    );
-    let dl = Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &dl_script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to download update: {e}"))?;
-
-    if !dl.status.success() || !temp_path.exists() {
+    // A fresh private folder: nothing planted earlier can sit next to the installer.
+    let dir = tempfile::Builder::new()
+        .prefix("rustyrar-update-")
+        .tempdir()
+        .map_err(|e| format!("cannot create a temporary folder: {e}"))?;
+    let setup = dir.path().join("setup.exe");
+    let signature = dir.path().join("setup.exe.minisig");
+    let script = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; \
+         Invoke-WebRequest -Uri \"$env:RR_URL.minisig\" -OutFile $env:RR_SIG -UseBasicParsing -TimeoutSec 30; \
+         Invoke-WebRequest -Uri $env:RR_URL -OutFile $env:RR_SETUP -UseBasicParsing -TimeoutSec 300";
+    let dl = powershell(
+        script,
+        &[
+            ("RR_URL", installer_url.as_ref()),
+            ("RR_SIG", signature.as_os_str()),
+            ("RR_SETUP", setup.as_os_str()),
+        ],
+    )
+    .output()
+    .map_err(|e| format!("failed to download update: {e}"))?;
+    if !dl.status.success() {
         let stderr = String::from_utf8_lossy(&dl.stderr);
         return Err(format!("update download failed: {}", stderr.trim()));
     }
 
-    let relaunch_exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
-        .replace('\'', "''");
+    let data = std::fs::read(&setup).map_err(|e| format!("cannot read the update: {e}"))?;
+    let signature = std::fs::read_to_string(&signature)
+        .map_err(|e| format!("cannot read the update signature: {e}"))?;
+    verify_installer(PUBLIC_KEY, &data, &signature, current_version())?;
 
-    // Wait briefly for current process to exit, run silent installer in-place, relaunch updated app, clean up temp file.
-    let helper = format!(
-        "Start-Sleep -Milliseconds 900; \
-         $p = Start-Process -FilePath '{temp_str}' -ArgumentList '/S' -Wait -PassThru; \
-         Remove-Item -LiteralPath '{temp_str}' -Force -ErrorAction SilentlyContinue; \
-         if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath '{relaunch_exe}')) {{ Start-Process -FilePath '{relaunch_exe}' }}"
-    );
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &helper])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("failed to start updater: {e}"))?;
+    // Wait for this process to exit, install silently, start the new version, clean up.
+    let relaunch = std::env::current_exe().map_err(|e| e.to_string())?;
+    let helper = "Wait-Process -Id $env:RR_PID -Timeout 30 -ErrorAction SilentlyContinue; \
+         $p = Start-Process -FilePath $env:RR_SETUP -ArgumentList '/S' -Wait -PassThru; \
+         Remove-Item -LiteralPath $env:RR_DIR -Recurse -Force -ErrorAction SilentlyContinue; \
+         if ($p.ExitCode -eq 0) { Start-Process -FilePath $env:RR_APP }";
+    let dir = dir.keep();
+    powershell(
+        helper,
+        &[
+            ("RR_PID", std::process::id().to_string().as_ref()),
+            ("RR_SETUP", setup.as_os_str()),
+            ("RR_DIR", dir.as_os_str()),
+            ("RR_APP", relaunch.as_os_str()),
+        ],
+    )
+    .spawn()
+    .map_err(|e| format!("failed to start updater: {e}"))?;
 
     Ok(())
 }
@@ -198,5 +256,30 @@ mod tests {
         assert!(is_newer("v1.0.0", "0.9.9"));
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.1.9", "0.2.0"));
+    }
+
+    #[test]
+    fn only_newer_versions_signed_with_our_key_are_accepted() {
+        use minisign::{KeyAlgorithm, KeyPair};
+        let ours = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let key = ours.pk.to_base64();
+        let sign = |pair: &KeyPair, comment: &str| {
+            minisign::sign(None, &pair.sk, &b"setup"[..], Some(comment), None)
+                .unwrap()
+                .into_string()
+        };
+        let good = sign(&ours, "RustyRAR 1.2.0");
+        assert_eq!(verify_installer(&key, b"setup", &good, "1.1.9"), Ok(()));
+        assert!(verify_installer(&key, b"tampered", &good, "1.1.9").is_err());
+        assert!(verify_installer(&key, b"setup", &good, "1.2.0").is_err());
+        assert!(
+            verify_installer(&key, b"setup", &good.replace("1.2.0", "9.9.9"), "1.1.9").is_err()
+        );
+        assert!(verify_installer(&key, b"setup", &sign(&ours, "other"), "1.1.9").is_err());
+        assert!(
+            verify_installer(&key, b"setup", &sign(&other, "RustyRAR 1.2.0"), "1.1.9").is_err()
+        );
+        assert!(verify_installer("", b"setup", &good, "1.1.9").is_err());
     }
 }

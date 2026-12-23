@@ -31,7 +31,9 @@ fn main() {
             }
             "create" if args.len() >= 4 => {
                 let action = StartupAction::CreateZip {
-                    output_path: args[2].clone(),
+                    output_path: rustyrar_core::unique_path(args[2].as_ref())
+                        .to_string_lossy()
+                        .into_owned(),
                     inputs: args[3..].to_vec(),
                 };
                 rustyrar_desktop::run_with_action(None, Some(action));

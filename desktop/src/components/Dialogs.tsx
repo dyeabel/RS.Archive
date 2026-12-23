@@ -345,7 +345,7 @@ export function ExtractDialog({
 }: ExtractDialogProps) {
   const [mode, setMode] = useState<"to_folder" | "here" | "custom">("custom");
   const [customDir, setCustomDir] = useState<string>(dirname(archivePath));
-  const [overwrite, setOverwrite] = useState(true);
+  const [overwrite, setOverwrite] = useState(false);
   const [password, setPassword] = useState("");
 
   useEffect(() => {

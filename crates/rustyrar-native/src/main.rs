@@ -13,15 +13,18 @@ use eframe::egui::{
 use rustyrar_core::{
     create_archive, extract_archive, list_archive, test_archive, ArchiveEntry, ArchiveFormat,
     ArchiveListing, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    OperationSummary, ProgressTracker, TestSummary,
+    OperationSummary, ProgressTracker, RustyRarError, TestSummary, unique_path,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 const APP_TITLE: &str = "RustyRAR";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const GITHUB_URL: &str = "https://github.com/Sujalx77/Rustyrar";
+const GITHUB_URL: &str = "https://github.com/dyeabel/Rustyrar";
+const ORIGINAL_URL: &str = "https://github.com/Sujalx77/Rustyrar";
+const ERROR_COLOR: Color32 = Color32::from_rgb(248, 113, 113);
+const MAX_ROWS: usize = 3000;
 const ACCENT: Color32 = Color32::from_rgb(234, 113, 40);
 
 fn fmt_bytes(b: u64) -> String {
@@ -136,22 +139,214 @@ fn parse_launch_mode() -> LaunchMode {
     }
 }
 
-enum OpResult {
-    Extract(Result<OperationSummary, String>),
-    Create(Result<OperationSummary, String>),
-    Test(Result<TestSummary, String>),
-    #[cfg(windows)]
-    Update(Result<updater::UpdateInfo, String>),
+/// One background operation. Kept after it ends, so that it can be repeated with a password
+/// or with permission to overwrite.
+#[derive(Clone)]
+enum Job {
+    Open(PathBuf),
+    Extract {
+        archive: PathBuf,
+        target: ExtractTarget,
+        overwrite: bool,
+        unlimited: bool,
+    },
+    Create {
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        format: ArchiveFormat,
+        level: CompressionLevel,
+        password: Option<String>,
+        overwrite: bool,
+    },
+    Test(PathBuf),
 }
 
+enum JobOutput {
+    Opened(ArchiveListing),
+    Extracted(OperationSummary),
+    Created(OperationSummary),
+    Tested(TestSummary),
+}
+
+impl Job {
+    /// The existing archive this job reads.
+    fn archive(&self) -> Option<&Path> {
+        match self {
+            Job::Open(p) | Job::Test(p) | Job::Extract { archive: p, .. } => Some(p),
+            Job::Create { .. } => None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match self {
+            Job::Open(p) => format!("Opening {}...", name(p)),
+            Job::Extract { archive, .. } => format!("Extracting {}...", name(archive)),
+            Job::Create { output, .. } => format!("Creating {}...", name(output)),
+            Job::Test(p) => format!("Testing {}...", name(p)),
+        }
+    }
+
+    fn run(
+        self,
+        archive_password: Option<String>,
+        rar_exe: PathBuf,
+        tracker: &ProgressTracker,
+        cancel: &CancelToken,
+    ) -> Result<JobOutput, RustyRarError> {
+        match self {
+            Job::Open(path) => {
+                list_archive(&path, archive_password.as_deref()).map(JobOutput::Opened)
+            }
+            Job::Test(path) => test_archive(&path, archive_password.as_deref(), tracker, cancel)
+                .map(JobOutput::Tested),
+            Job::Extract {
+                archive,
+                target,
+                overwrite,
+                unlimited,
+            } => {
+                let opts = ExtractOptions {
+                    archive_path: archive,
+                    target,
+                    password: archive_password,
+                    selected_entries: Vec::new(),
+                    overwrite,
+                    max_output_bytes: unlimited.then_some(u64::MAX),
+                };
+                extract_archive(&opts, 0, tracker, cancel).map(JobOutput::Extracted)
+            }
+            Job::Create {
+                inputs,
+                output,
+                format: ArchiveFormat::Rar,
+                level,
+                password,
+                ..
+            } => create_rar_external(&rar_exe, &inputs, &output, level, password.as_deref(), cancel)
+                .map(JobOutput::Created),
+            Job::Create {
+                inputs,
+                output,
+                format,
+                level,
+                password,
+                overwrite,
+            } => {
+                let opts = CreateOptions {
+                    inputs,
+                    output_path: output,
+                    format,
+                    level,
+                    password,
+                    threads: 0,
+                    overwrite,
+                };
+                create_archive(&opts, tracker, cancel).map(JobOutput::Created)
+            }
+        }
+    }
+}
+
+/// Let WinRAR's own `Rar.exe` build the archive under a temporary name, then move it into place.
+/// (Pointed at an existing archive, `rar a` would add to it instead of replacing it.)
+fn create_rar_external(
+    rar_exe: &Path,
+    inputs: &[PathBuf],
+    output_path: &Path,
+    level: CompressionLevel,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<OperationSummary, RustyRarError> {
+    if !rar_exe.is_file() {
+        return Err(RustyRarError::InvalidInput(
+            "External Rar.exe not configured. Set its path in Settings.".to_owned(),
+        ));
+    }
+    let started = std::time::Instant::now();
+    let tmp = output_path.with_file_name(format!(".rustyrar-{}.tmp.rar", std::process::id()));
+    let m_flag = match level {
+        CompressionLevel::Store => "-m0",
+        CompressionLevel::Fast => "-m1",
+        CompressionLevel::Normal => "-m3",
+        CompressionLevel::Maximum => "-m5",
+    };
+    let mut cmd = std::process::Command::new(rar_exe);
+    cmd.args(["a", "-r", "-ep1", "-y", "-idq", m_flag]);
+    if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        cmd.arg(format!("-p{pw}"));
+    }
+    // Everything after `--` is a file name, even when it starts with a dash.
+    cmd.arg("--").arg(&tmp).args(inputs);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let run = || -> Result<(), RustyRarError> {
+        let mut child = cmd.spawn()?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RustyRarError::Cancelled);
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if !status.success() {
+            return Err(RustyRarError::Rar(format!(
+                "Rar.exe failed with exit code {}",
+                status.code().unwrap_or(-1)
+            )));
+        }
+        Ok(std::fs::rename(&tmp, output_path)?)
+    };
+    let mut run = run;
+    if let Err(e) = run() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let secs = (elapsed_ms as f64 / 1000.0).max(0.001);
+    Ok(OperationSummary {
+        output_path: output_path.to_path_buf(),
+        format: ArchiveFormat::Rar,
+        files_processed: inputs.len() as u64,
+        bytes_processed: bytes,
+        elapsed_ms,
+        average_speed_mb_s: (bytes as f64 / (1024.0 * 1024.0)) / secs,
+        warnings: Vec::new(),
+    })
+}
+
+/// A question the user has to answer before the last job can continue.
+enum Prompt {
+    Password { input: String, wrong: bool },
+    Overwrite(String),
+    SizeLimit(u64),
+}
+
+enum Event {
+    Job(Result<JobOutput, RustyRarError>),
+    #[cfg(windows)]
+    Update(Result<updater::UpdateInfo, String>),
+    #[cfg(windows)]
+    InstallerStarted(Result<(), String>),
+}
+
+#[derive(Default)]
 struct SharedState {
     busy: bool,
-    status: String,
     current_file: String,
     progress_pct: f32,
-    result: Option<OpResult>,
-    done: bool,
-    had_error: bool,
+    events: Vec<Event>,
 }
 
 struct RustyRarApp {
@@ -160,8 +355,10 @@ struct RustyRarApp {
     logo_tex: Option<egui::TextureHandle>,
 
     // Open archive state
-    listing: Option<ArchiveListing>,
-    archive_password: String,
+    listing: Option<Arc<ArchiveListing>>,
+    /// Password entered for the archive at `password_path`.
+    archive_password: Option<String>,
+    password_path: Option<PathBuf>,
     filter: String,
     last_error: Option<String>,
     toast: Option<String>,
@@ -188,6 +385,11 @@ struct RustyRarApp {
     update_available_dot: bool,
 
     // Background job state
+    ctx: egui::Context,
+    status: String,
+    last_job: Option<Job>,
+    prompt: Option<Prompt>,
+    warnings: Vec<String>,
     cancel: CancelToken,
     shared: Arc<Mutex<SharedState>>,
 }
@@ -217,7 +419,8 @@ impl RustyRarApp {
             mode: mode.clone(),
             logo_tex,
             listing: None,
-            archive_password: String::new(),
+            archive_password: None,
+            password_path: None,
             filter: String::new(),
             last_error: None,
             toast: None,
@@ -238,30 +441,35 @@ impl RustyRarApp {
             update_error: None,
             #[cfg(windows)]
             update_available_dot: false,
+            ctx: cc.egui_ctx.clone(),
+            status: String::new(),
+            last_job: None,
+            prompt: None,
+            warnings: Vec::new(),
             cancel: CancelToken::new(),
-            shared: Arc::new(Mutex::new(SharedState {
-                busy: false,
-                status: String::new(),
-                current_file: String::new(),
-                progress_pct: 0.0,
-                result: None,
-                done: false,
-                had_error: false,
-            })),
+            shared: Arc::default(),
         };
 
         match mode {
             LaunchMode::Normal(Some(p)) => app.open_archive(p),
             LaunchMode::QuickExtract { archive, target } => {
-                app.start_extract(archive, target, Vec::new(), true);
+                app.start_extract(archive, target);
             }
             LaunchMode::QuickCreate { output, inputs } => {
-                app.start_create_direct(inputs, output, ArchiveFormat::Zip, CompressionLevel::Normal, None);
+                app.start(Job::Create {
+                    inputs,
+                    // Explorer cannot ask, so an existing archive keeps its name.
+                    output: unique_path(&output),
+                    format: ArchiveFormat::Zip,
+                    level: CompressionLevel::Normal,
+                    password: None,
+                    overwrite: false,
+                });
             }
             LaunchMode::Normal(None) => {
                 // Silent background update check on startup
                 #[cfg(windows)]
-                app.trigger_update_check(cc.egui_ctx.clone());
+                app.trigger_update_check();
             }
         }
         app
@@ -286,82 +494,62 @@ impl RustyRarApp {
     }
 
     fn open_archive(&mut self, path: PathBuf) {
-        let pw = (!self.archive_password.is_empty()).then_some(self.archive_password.as_str());
-        match list_archive(&path, pw) {
-            Ok(listing) => {
-                self.toast = Some(format!(
-                    "Opened {} ({} files)",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    listing.entry_count
-                ));
-                self.listing = Some(listing);
-                self.last_error = None;
-            }
-            Err(e) => {
-                self.last_error = Some(e.to_string());
+        self.start(Job::Open(path));
+    }
+
+    fn start_extract(&mut self, archive: PathBuf, target: ExtractTarget) {
+        self.start(Job::Extract {
+            archive,
+            target,
+            overwrite: false,
+            unlimited: false,
+        });
+    }
+
+    fn start(&mut self, job: Job) {
+        if self.shared.lock().unwrap().busy {
+            return;
+        }
+        if let Some(path) = job.archive() {
+            if self.password_path.as_deref() != Some(path) {
+                self.archive_password = None;
+                self.password_path = Some(path.to_path_buf());
             }
         }
-    }
-
-    fn make_tracker(op: &str, shared: Arc<Mutex<SharedState>>) -> ProgressTracker {
-        ProgressTracker::new(op, 0, 0, move |ev| {
-            if let Ok(mut s) = shared.lock() {
-                s.progress_pct = ev.percent as f32;
-                s.current_file = ev.current_file;
-            }
-        })
-    }
-
-    fn start_extract(
-        &mut self,
-        archive_path: PathBuf,
-        target: ExtractTarget,
-        selected_entries: Vec<String>,
-        overwrite: bool,
-    ) {
+        self.status = job.describe();
+        self.last_job = Some(job.clone());
+        self.prompt = None;
+        self.last_error = None;
+        self.toast = None;
+        self.warnings.clear();
         self.cancel = CancelToken::new();
+
         let cancel = self.cancel.clone();
         let shared = self.shared.clone();
-        let password = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        let ctx = self.ctx.clone();
+        let password = self.archive_password.clone();
+        let rar_exe = PathBuf::from(self.rar_exe_path.trim());
         {
             let mut s = shared.lock().unwrap();
             s.busy = true;
-            s.done = false;
-            s.had_error = false;
             s.progress_pct = 0.0;
             s.current_file.clear();
-            s.status = format!(
-                "Extracting {}...",
-                archive_path.file_name().unwrap_or_default().to_string_lossy()
-            );
         }
         thread::spawn(move || {
-            let tracker = Self::make_tracker("extract", shared.clone());
-            let opts = ExtractOptions {
-                archive_path,
-                target,
-                password,
-                selected_entries,
-                overwrite,
-            };
-            let res = extract_archive(&opts, 0, &tracker, &cancel).map_err(|e| e.to_string());
-            let mut s = shared.lock().unwrap();
-            s.busy = false;
-            s.done = true;
-            s.had_error = res.is_err();
-            if res.is_ok() {
-                s.progress_pct = 100.0;
+            let progress = shared.clone();
+            let tracker = ProgressTracker::new("job", 0, 0, move |ev| {
+                if let Ok(mut s) = progress.lock() {
+                    s.progress_pct = ev.percent as f32;
+                    s.current_file = ev.current_file;
+                }
+            });
+            let res = job.run(password, rar_exe, &tracker, &cancel);
+            {
+                let mut s = shared.lock().unwrap();
+                s.busy = false;
+                s.events.push(Event::Job(res));
             }
-            s.status = match &res {
-                Ok(sum) => format!(
-                    "Extracted {} files ({}) in {:.2}s",
-                    sum.files_processed,
-                    fmt_bytes(sum.bytes_processed),
-                    sum.elapsed_ms as f64 / 1000.0
-                ),
-                Err(err) => err.clone(),
-            };
-            s.result = Some(OpResult::Extract(res));
+            ctx.request_repaint();
         });
     }
 
@@ -447,227 +635,202 @@ impl RustyRarApp {
         None
     }
 
-    fn create_rar_external(
-        rar_exe: &std::path::Path,
-        inputs: &[PathBuf],
-        output_path: &std::path::Path,
-        level: CompressionLevel,
-        password: Option<&str>,
-    ) -> Result<OperationSummary, String> {
-        let started = std::time::Instant::now();
-        let m_flag = match level {
-            CompressionLevel::Store => "-m0",
-            CompressionLevel::Fast => "-m1",
-            CompressionLevel::Normal => "-m3",
-            CompressionLevel::Maximum => "-m5",
-        };
-        let mut cmd = std::process::Command::new(rar_exe);
-        cmd.args(["a", "-r", "-ep1", "-y", m_flag]);
-        if let Some(pw) = password.filter(|s| !s.is_empty()) {
-            cmd.arg(format!("-p{pw}"));
-        }
-        cmd.arg(output_path);
-        for inp in inputs {
-            cmd.arg(inp);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed to launch Rar.exe: {e}"))?;
-        if !out.status.success() {
-            let err_txt = String::from_utf8_lossy(&out.stderr);
-            let std_txt = String::from_utf8_lossy(&out.stdout);
-            let detail = if !err_txt.trim().is_empty() {
-                err_txt.trim()
-            } else {
-                std_txt.trim()
-            };
-            return Err(format!(
-                "Rar.exe failed (exit {}): {}",
-                out.status.code().unwrap_or(-1),
-                detail.lines().last().unwrap_or("unknown error")
-            ));
-        }
-        let bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        let secs = (elapsed_ms as f64 / 1000.0).max(0.001);
-        Ok(OperationSummary {
-            output_path: output_path.to_path_buf(),
-            format: ArchiveFormat::Rar,
-            files_processed: inputs.len() as u64,
-            bytes_processed: bytes,
-            elapsed_ms,
-            average_speed_mb_s: (bytes as f64 / (1024.0 * 1024.0)) / secs,
-        })
-    }
-
-    fn start_create_direct(
-        &mut self,
-        inputs: Vec<PathBuf>,
-        output_path: PathBuf,
-        format: ArchiveFormat,
-        level: CompressionLevel,
-        password: Option<String>,
-    ) {
-        self.cancel = CancelToken::new();
-        let cancel = self.cancel.clone();
-        let shared = self.shared.clone();
-        let rar_exe = (!self.rar_exe_path.trim().is_empty())
-            .then(|| PathBuf::from(self.rar_exe_path.trim()));
-        {
-            let mut s = shared.lock().unwrap();
-            s.busy = true;
-            s.done = false;
-            s.had_error = false;
-            s.progress_pct = 0.0;
-            s.current_file.clear();
-            s.status = format!(
-                "Creating {}...",
-                output_path.file_name().unwrap_or_default().to_string_lossy()
-            );
-        }
-        thread::spawn(move || {
-            let res = if format == ArchiveFormat::Rar {
-                match rar_exe {
-                    Some(exe) if exe.is_file() => Self::create_rar_external(
-                        &exe,
-                        &inputs,
-                        &output_path,
-                        level,
-                        password.as_deref(),
-                    ),
-                    _ => Err("External Rar.exe not configured. Set its path in Settings.".to_owned()),
-                }
-            } else {
-                let tracker = Self::make_tracker("create", shared.clone());
-                let opts = CreateOptions {
-                    inputs,
-                    output_path,
-                    format,
-                    level,
-                    password,
-                    threads: 0,
-                };
-                create_archive(&opts, &tracker, &cancel).map_err(|e| e.to_string())
-            };
-            let mut s = shared.lock().unwrap();
-            s.busy = false;
-            s.done = true;
-            s.had_error = res.is_err();
-            if res.is_ok() {
-                s.progress_pct = 100.0;
-            }
-            s.status = match &res {
-                Ok(sum) => format!(
-                    "Created {} ({} files, {}) in {:.2}s",
-                    sum.output_path.file_name().unwrap_or_default().to_string_lossy(),
-                    sum.files_processed,
-                    fmt_bytes(sum.bytes_processed),
-                    sum.elapsed_ms as f64 / 1000.0
-                ),
-                Err(err) => err.clone(),
-            };
-            s.result = Some(OpResult::Create(res));
-        });
-    }
-
-    fn start_test(&mut self, archive_path: PathBuf) {
-        self.cancel = CancelToken::new();
-        let cancel = self.cancel.clone();
-        let shared = self.shared.clone();
-        let password = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
-        {
-            let mut s = shared.lock().unwrap();
-            s.busy = true;
-            s.progress_pct = 0.0;
-            s.current_file.clear();
-            s.status = "Testing archive integrity...".into();
-        }
-        thread::spawn(move || {
-            let tracker = Self::make_tracker("test", shared.clone());
-            let res = test_archive(&archive_path, password.as_deref(), &tracker, &cancel)
-                .map_err(|e| e.to_string());
-            let mut s = shared.lock().unwrap();
-            s.busy = false;
-            s.result = Some(OpResult::Test(res));
-        });
+    #[cfg(windows)]
+    fn trigger_update_check(&mut self) {
+        self.run_updater(|| Event::Update(updater::check_for_update()));
     }
 
     #[cfg(windows)]
-    fn trigger_update_check(&mut self, ctx: egui::Context) {
+    fn run_updater(&mut self, work: impl FnOnce() -> Event + Send + 'static) {
         if self.update_checking {
             return;
         }
         self.update_checking = true;
         self.update_error = None;
         let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let res = updater::check_for_update();
-            let mut s = shared.lock().unwrap();
-            s.result = Some(OpResult::Update(res));
+            let event = work();
+            shared.lock().unwrap().events.push(event);
             ctx.request_repaint();
         });
     }
 
     fn poll_shared(&mut self) {
-        let taken = {
-            let mut s = self.shared.lock().unwrap();
-            s.result.take()
-        };
-        if let Some(res) = taken {
-            match res {
-                OpResult::Extract(Ok(sum)) => {
-                    self.toast = Some(format!(
-                        "Extracted {} files ({}) in {:.2}s",
-                        sum.files_processed,
-                        fmt_bytes(sum.bytes_processed),
-                        sum.elapsed_ms as f64 / 1000.0
-                    ));
-                    self.last_error = None;
-                }
-                OpResult::Extract(Err(e)) => self.last_error = Some(e),
-                OpResult::Create(Ok(sum)) => {
-                    self.toast = Some(format!(
-                        "Created {} ({})",
-                        sum.output_path.file_name().unwrap_or_default().to_string_lossy(),
-                        fmt_bytes(sum.bytes_processed)
-                    ));
-                    self.show_create = false;
-                    self.open_archive(sum.output_path);
-                }
-                OpResult::Create(Err(e)) => self.last_error = Some(e),
-                OpResult::Test(Ok(sum)) => {
-                    self.toast = Some(format!(
-                        "Integrity OK: {} files verified ({})",
-                        sum.files_tested,
-                        fmt_bytes(sum.bytes_verified)
-                    ));
-                    self.last_error = None;
-                }
-                OpResult::Test(Err(e)) => self.last_error = Some(e),
+        let events = std::mem::take(&mut self.shared.lock().unwrap().events);
+        for event in events {
+            match event {
+                Event::Job(Ok(output)) => self.job_finished(output),
+                Event::Job(Err(e)) => self.job_failed(e),
                 #[cfg(windows)]
-                OpResult::Update(Ok(info)) => {
+                Event::Update(res) => {
                     self.update_checking = false;
-                    self.update_available_dot = info.update_available;
-                    self.update_info = Some(info);
+                    match res {
+                        Ok(info) => {
+                            self.update_available_dot = info.update_available;
+                            self.update_info = Some(info);
+                        }
+                        Err(e) => self.update_error = Some(e),
+                    }
                 }
                 #[cfg(windows)]
-                OpResult::Update(Err(e)) => {
+                Event::InstallerStarted(res) => {
                     self.update_checking = false;
-                    self.update_error = Some(e);
+                    match res {
+                        Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => self.update_error = Some(e),
+                    }
                 }
             }
         }
     }
 
+    fn job_finished(&mut self, output: JobOutput) {
+        match output {
+            JobOutput::Opened(listing) => {
+                self.toast = Some(format!(
+                    "Opened {} ({} files)",
+                    listing.archive_path.file_name().unwrap_or_default().to_string_lossy(),
+                    listing.entry_count
+                ));
+                self.listing = Some(Arc::new(listing));
+            }
+            JobOutput::Extracted(sum) => {
+                self.toast = Some(format!(
+                    "Extracted {} files ({}) in {:.2}s",
+                    sum.files_processed,
+                    fmt_bytes(sum.bytes_processed),
+                    sum.elapsed_ms as f64 / 1000.0
+                ));
+                self.warnings = sum.warnings;
+            }
+            JobOutput::Created(sum) => {
+                if let Some(Job::Create { password, .. }) = &self.last_job {
+                    self.archive_password = password.clone();
+                    self.password_path = Some(sum.output_path.clone());
+                }
+                let toast = format!(
+                    "Created {} ({} files, {}) in {:.2}s",
+                    sum.output_path.file_name().unwrap_or_default().to_string_lossy(),
+                    sum.files_processed,
+                    fmt_bytes(sum.bytes_processed),
+                    sum.elapsed_ms as f64 / 1000.0
+                );
+                if matches!(self.mode, LaunchMode::Normal(_)) {
+                    self.show_create = false;
+                    self.create_password.clear();
+                    self.open_archive(sum.output_path);
+                }
+                self.toast = Some(toast);
+                self.warnings = sum.warnings;
+            }
+            JobOutput::Tested(sum) => {
+                self.toast = Some(format!(
+                    "Integrity OK: {} files verified ({})",
+                    sum.files_tested,
+                    fmt_bytes(sum.bytes_verified)
+                ));
+            }
+        }
+    }
+
+    fn job_failed(&mut self, error: RustyRarError) {
+        let extracting = matches!(self.last_job, Some(Job::Extract { .. }));
+        let password = |wrong| Prompt::Password {
+            input: String::new(),
+            wrong,
+        };
+        match error {
+            RustyRarError::PasswordRequired => self.prompt = Some(password(false)),
+            RustyRarError::InvalidPassword => self.prompt = Some(password(true)),
+            RustyRarError::AlreadyExists(path) if extracting => {
+                self.prompt = Some(Prompt::Overwrite(path));
+            }
+            RustyRarError::SizeLimit(limit) => self.prompt = Some(Prompt::SizeLimit(limit)),
+            e => self.last_error = Some(e.to_string()),
+        }
+    }
+
+    /// Show the pending question and repeat the last job when the user agrees.
+    fn draw_prompt(&mut self, ui: &mut egui::Ui) {
+        let Some(mut prompt) = self.prompt.take() else {
+            return;
+        };
+        let mut accept = false;
+        let label = match &mut prompt {
+            Prompt::Password { input, wrong } => {
+                if *wrong {
+                    ui.label(RichText::new("Wrong password, or the archive is damaged.").color(ERROR_COLOR));
+                } else {
+                    ui.label("This archive is protected by a password.");
+                }
+                let edit = ui.add(
+                    egui::TextEdit::singleline(input)
+                        .password(true)
+                        .hint_text("Password")
+                        .desired_width(260.0),
+                );
+                accept = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.memory(|m| m.focused().is_none()) {
+                    edit.request_focus();
+                }
+                "Continue"
+            }
+            Prompt::Overwrite(path) => {
+                ui.label("Some files already exist, for example:");
+                ui.label(RichText::new(path.as_str()).small().strong());
+                "Replace existing files"
+            }
+            Prompt::SizeLimit(limit) => {
+                ui.label(format!(
+                    "The archive unpacks to more than {}. It may be an archive bomb made to fill the disk.",
+                    fmt_bytes(*limit)
+                ));
+                "Extract anyway"
+            }
+        };
+        ui.add_space(6.0);
+        let mut dismiss = false;
+        ui.horizontal(|ui| {
+            accept |= ui.button(label).clicked();
+            dismiss = ui.button("Cancel").clicked();
+        });
+        if dismiss {
+            self.last_error = Some("Cancelled.".to_owned());
+            return;
+        }
+        if !accept {
+            self.prompt = Some(prompt);
+            return;
+        }
+        let Some(mut job) = self.last_job.clone() else {
+            return;
+        };
+        match (&prompt, &mut job) {
+            (Prompt::Password { input, .. }, _) => self.archive_password = Some(input.clone()),
+            (Prompt::Overwrite(_), Job::Extract { overwrite, .. }) => *overwrite = true,
+            // The first run checked for conflicts, so whatever exists now is its own output.
+            (Prompt::SizeLimit(_), Job::Extract { overwrite, unlimited, .. }) => {
+                *overwrite = true;
+                *unlimited = true;
+            }
+            _ => {}
+        }
+        self.start(job);
+    }
+
+    fn draw_warnings(&self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            for w in &self.warnings {
+                ui.label(RichText::new(format!("• {w}")).small());
+            }
+        });
+    }
+
     fn draw_quick_mode(&mut self, ctx: &egui::Context) {
-        let (busy, status, done, had_error, pct, cur_file) = {
+        let (busy, pct, cur_file) = {
             let s = self.shared.lock().unwrap();
-            (s.busy, s.status.clone(), s.done, s.had_error, s.progress_pct, s.current_file.clone())
+            (s.busy, s.progress_pct, s.current_file.clone())
         };
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
@@ -682,22 +845,27 @@ impl RustyRarApp {
                     .strong(),
                 );
                 ui.add_space(8.0);
-                ui.label(RichText::new(status).color(if had_error {
-                    Color32::from_rgb(248, 113, 113)
-                } else {
-                    Color32::GRAY
-                }));
+                if self.prompt.is_some() {
+                    self.draw_prompt(ui);
+                    return;
+                }
+                let finished = !busy && self.last_error.is_none();
+                match (&self.last_error, &self.toast) {
+                    (Some(e), _) => ui.label(RichText::new(e).color(ERROR_COLOR)),
+                    (None, Some(done)) if !busy => ui.label(done),
+                    _ => ui.label(RichText::new(&self.status).color(Color32::GRAY)),
+                };
                 ui.add_space(12.0);
                 let frac = (pct / 100.0).clamp(0.0, 1.0);
                 ui.add(
-                    egui::ProgressBar::new(if done && !had_error { 1.0 } else { frac })
+                    egui::ProgressBar::new(if finished { 1.0 } else { frac })
                         .desired_width(400.0)
                         .fill(ACCENT)
                         .show_percentage(),
                 );
                 if !cur_file.is_empty() && busy {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(cur_file).small().weak());
+                    ui.add(egui::Label::new(RichText::new(cur_file).small().weak()).truncate());
                 }
                 ui.add_space(14.0);
                 if busy {
@@ -706,6 +874,9 @@ impl RustyRarApp {
                     }
                 } else if ui.button("Close").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if !self.warnings.is_empty() {
+                    self.draw_warnings(ui);
                 }
             });
         });
@@ -809,27 +980,27 @@ impl RustyRarApp {
                         if ui.add_enabled(has_listing && !busy, egui::Button::new("Extract Here")).clicked() {
                             ui.close_menu();
                             if let Some(l) = self.listing.clone() {
-                                self.start_extract(l.archive_path, ExtractTarget::Here, Vec::new(), true);
+                                self.start_extract(l.archive_path.clone(), ExtractTarget::Here);
                             }
                         }
                         if ui.add_enabled(has_listing && !busy, egui::Button::new("Extract to Folder")).clicked() {
                             ui.close_menu();
                             if let Some(l) = self.listing.clone() {
-                                self.start_extract(l.archive_path, ExtractTarget::ToFolder, Vec::new(), true);
+                                self.start_extract(l.archive_path.clone(), ExtractTarget::ToFolder);
                             }
                         }
                         if ui.add_enabled(has_listing && !busy, egui::Button::new("Smart Extract (BandiZip-style)")).clicked() {
                             ui.close_menu();
                             if let Some(l) = self.listing.clone() {
                                 let tgt = Self::smart_extract_target(&l);
-                                self.start_extract(l.archive_path, tgt, Vec::new(), true);
+                                self.start_extract(l.archive_path.clone(), tgt);
                             }
                         }
                         if ui.add_enabled(has_listing && !busy, egui::Button::new("Extract To...")).clicked() {
                             ui.close_menu();
                             if let Some(l) = self.listing.clone() {
                                 if let Some(dir) = dialogs::pick_folder_dialog("Select Extract Folder") {
-                                    self.start_extract(l.archive_path, ExtractTarget::Custom(dir), Vec::new(), true);
+                                    self.start_extract(l.archive_path.clone(), ExtractTarget::Custom(dir));
                                 }
                             }
                         }
@@ -837,7 +1008,7 @@ impl RustyRarApp {
                         if ui.add_enabled(has_listing && !busy, egui::Button::new("Test Archive")).clicked() {
                             ui.close_menu();
                             if let Some(l) = self.listing.clone() {
-                                self.start_test(l.archive_path);
+                                self.start(Job::Test(l.archive_path.clone()));
                             }
                         }
                     });
@@ -866,7 +1037,7 @@ impl RustyRarApp {
                     ui.menu_button("Help", |ui| {
                         if ui.button("GitHub Repository").clicked() {
                             ui.close_menu();
-                            ctx.open_url(egui::OpenUrl::new_tab("https://github.com/Sujalx77/Rustyrar"));
+                            ctx.open_url(egui::OpenUrl::new_tab(GITHUB_URL));
                         }
                         ui.label(RichText::new(format!("RustyRAR v{APP_VERSION} by Sujalx7")).small().weak());
                     });
@@ -895,25 +1066,19 @@ impl RustyRarApp {
                     if Self::toolbar_btn(ui, "Extract To", "📤", Color32::from_rgb(59, 130, 246), has_listing && !busy) {
                         if let Some(l) = self.listing.clone() {
                             if let Some(dir) = dialogs::pick_folder_dialog("Select Extract Folder") {
-                                self.start_extract(l.archive_path, ExtractTarget::Custom(dir), Vec::new(), true);
+                                self.start_extract(l.archive_path.clone(), ExtractTarget::Custom(dir));
                             }
                         }
                     }
                     if Self::toolbar_btn(ui, "Smart", "⚡", Color32::from_rgb(34, 197, 94), has_listing && !busy) {
                         if let Some(l) = self.listing.clone() {
                             let tgt = Self::smart_extract_target(&l);
-                            let mode_lbl = match tgt {
-                                ExtractTarget::Here => "Here (single root item)",
-                                ExtractTarget::ToFolder => "New subfolder (multiple items)",
-                                ExtractTarget::Custom(_) => "Custom",
-                            };
-                            self.toast = Some(format!("Smart Extract → {mode_lbl}"));
-                            self.start_extract(l.archive_path, tgt, Vec::new(), true);
+                            self.start_extract(l.archive_path.clone(), tgt);
                         }
                     }
                     if Self::toolbar_btn(ui, "Test", "✔", Color32::from_rgb(16, 185, 129), has_listing && !busy) {
                         if let Some(l) = self.listing.clone() {
-                            self.start_test(l.archive_path);
+                            self.start(Job::Test(l.archive_path.clone()));
                         }
                     }
                     ui.separator();
@@ -1030,7 +1195,7 @@ impl RustyRarApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if let Some(first) = dropped.first() {
+        if let Some(first) = dropped.first().filter(|_| !busy) {
             self.open_archive(first.clone());
         }
 
@@ -1062,7 +1227,7 @@ impl RustyRarApp {
                             ui.strong("Method");
                             ui.end_row();
 
-                            for e in entries.iter().take(3000) {
+                            for e in entries.iter().take(MAX_ROWS) {
                                 let icon = if e.is_dir { "📁 " } else { "📄 " };
                                 let lock = if e.encrypted { " 🔒" } else { "" };
                                 ui.label(format!("{icon}{}{lock}", e.path));
@@ -1100,6 +1265,12 @@ impl RustyRarApp {
                                 ui.end_row();
                             }
                         });
+                    if entries.len() > MAX_ROWS {
+                        ui.label(format!(
+                            "{} more entries are not shown. Use the filter to narrow the list.",
+                            entries.len() - MAX_ROWS
+                        ));
+                    }
                 });
             } else {
                 ui.vertical_centered(|ui| {
@@ -1129,6 +1300,25 @@ impl RustyRarApp {
                 });
             }
         });
+
+        if self.prompt.is_some() {
+            egui::Window::new("RustyRAR")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| self.draw_prompt(ui));
+        }
+        if !self.warnings.is_empty() && !busy {
+            let mut open = true;
+            egui::Window::new("Please note")
+                .open(&mut open)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| self.draw_warnings(ui));
+            if !open {
+                self.warnings.clear();
+            }
+        }
 
         // Create Archive modal
         if self.show_create {
@@ -1245,7 +1435,15 @@ impl RustyRarApp {
                             let pw = (!self.create_password.is_empty())
                                 .then(|| self.create_password.clone());
                             let inputs = self.create_inputs.clone();
-                            self.start_create_direct(inputs, out, self.create_format, self.create_level, pw);
+                            self.start(Job::Create {
+                                inputs,
+                                output: out,
+                                format: self.create_format,
+                                level: self.create_level,
+                                password: pw,
+                                // The save dialog has already asked.
+                                overwrite: true,
+                            });
                         }
                     }
                 });
@@ -1337,11 +1535,11 @@ impl RustyRarApp {
                                 .add_enabled(!self.update_checking, egui::Button::new("Check now"))
                                 .clicked()
                             {
-                                self.trigger_update_check(ctx.clone());
+                                self.trigger_update_check();
                             }
                         });
                         if self.update_checking {
-                            ui.label(RichText::new("Checking GitHub Releases...").weak());
+                            ui.label(RichText::new("Contacting GitHub Releases...").weak());
                         } else if let Some(err) = &self.update_error {
                             ui.label(RichText::new(err).color(Color32::from_rgb(248, 113, 113)).small());
                         } else if let Some(info) = self.update_info.clone() {
@@ -1353,13 +1551,14 @@ impl RustyRarApp {
                                 );
                                 if let (Some(url), Some(name)) = (info.installer_url, info.installer_name) {
                                     if ui.button("Download & Install Update").clicked() {
-                                        if let Err(e) = updater::download_and_launch_installer(&url, &name) {
-                                            self.update_error = Some(e);
-                                        } else {
-                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                        }
+                                        self.run_updater(move || {
+                                            Event::InstallerStarted(
+                                                updater::download_and_launch_installer(&url, &name),
+                                            )
+                                        });
                                     }
                                 }
+                                ui.hyperlink_to("Open the release page", info.release_url);
                             } else {
                                 ui.label(
                                     RichText::new("You are on the latest version.")
@@ -1370,8 +1569,9 @@ impl RustyRarApp {
                         ui.separator();
                     }
                     ui.horizontal(|ui| {
-                        ui.label("About RustyRAR by Sujalx7 —");
-                        ui.hyperlink_to("github.com/Sujalx77/Rustyrar", GITHUB_URL);
+                        ui.hyperlink_to("Project page", GITHUB_URL);
+                        ui.label("— based on");
+                        ui.hyperlink_to("RustyRAR by Sujalx7", ORIGINAL_URL);
                     });
                 });
             self.show_settings = open;
@@ -1404,12 +1604,12 @@ fn main() -> eframe::Result<()> {
         .with_title(APP_TITLE)
         .with_app_id("dev.rustyrar.app")
         .with_inner_size(if is_quick {
-            [460.0, 175.0]
+            [480.0, 230.0]
         } else {
             [1040.0, 680.0]
         })
         .with_min_inner_size(if is_quick {
-            [400.0, 150.0]
+            [400.0, 200.0]
         } else {
             [720.0, 460.0]
         });
