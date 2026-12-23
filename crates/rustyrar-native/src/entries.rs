@@ -1,11 +1,13 @@
 //! The list of archive entries: selecting, dragging out, and changing them.
 
 use super::*;
+use theme::{icon, semi};
 use egui_extras::{Column, TableBuilder};
 use rustyrar_core::{ArchiveEdit, supports_edit, volume_paths};
 use std::collections::BTreeSet;
 
 const COLUMNS: [&str; 7] = ["Name", "Size", "Type", "Packed", "Ratio", "Modified", "Method"];
+const WIDTHS: [f32; 7] = [0.0, 84.0, 84.0, 84.0, 70.0, 125.0, 80.0];
 
 /// One line of the list. A folder may exist only as a part of longer paths.
 #[derive(Clone, Default, Debug)]
@@ -227,6 +229,10 @@ impl EntryView {
         self.look.dir = parent(&self.look.dir).to_owned();
     }
 
+    pub fn go_to(&mut self, dir: String) {
+        self.look.dir = dir;
+    }
+
     pub fn flat(&mut self) -> &mut bool {
         &mut self.look.flat
     }
@@ -259,14 +265,15 @@ pub enum EntryAction {
 impl RustyRarApp {
     /// Buttons for the selected entries, in the menu bar and in the right-click menu.
     pub fn entry_menu(ui: &mut egui::Ui, view: &EntryView, idle: bool) -> Option<EntryAction> {
+        theme::menu(ui);
         let count = view.selected_count();
         let file = view.single().is_some_and(|r| !r.is_dir);
         let edit = idle && view.editable;
         let mut action = None;
-        let mut button = |ui: &mut egui::Ui, label: &str, enabled: bool, changes: bool, what: EntryAction| {
-            let response = ui.add_enabled(enabled, egui::Button::new(label));
+        let mut button = |ui: &mut egui::Ui, (glyph, label, keys): (&str, &str, &str), enabled: bool, changes: bool, what: EntryAction| {
+            let response = theme::menu_item(ui, glyph, label, keys, enabled);
             let response = if idle && changes && !view.editable {
-                response.on_disabled_hover_text("This archive cannot be changed.")
+                response.on_hover_text("This archive cannot be changed.")
             } else {
                 response
             };
@@ -275,18 +282,18 @@ impl RustyRarApp {
                 ui.close_menu();
             }
         };
-        button(ui, "Open  (Enter)", idle && count == 1, false, EntryAction::Open(OpenWith::Default));
-        button(ui, "Open With...", idle && file, false, EntryAction::Open(OpenWith::Choose));
-        button(ui, "Edit in Text Editor  (F4)", idle && file, false, EntryAction::Open(OpenWith::Editor));
-        ui.separator();
-        button(ui, "Extract Selected To...", idle && count > 0, false, EntryAction::ExtractSelected);
-        ui.separator();
-        button(ui, "Rename...  (F2)", edit && count == 1, true, EntryAction::Rename);
-        button(ui, "Delete...  (Del)", edit && count > 0, true, EntryAction::Delete);
-        button(ui, "Add Files to This Archive...", edit, true, EntryAction::AddFiles);
-        button(ui, "Add Folder to This Archive...", edit, true, EntryAction::AddFolder);
-        ui.separator();
-        button(ui, "Info  (Alt+Enter)", true, false, EntryAction::Info);
+        button(ui, (icon::ARROW_SQUARE_OUT, "Open", "Enter"), idle && count == 1, false, EntryAction::Open(OpenWith::Default));
+        button(ui, (icon::APP_WINDOW, "Open With...", ""), idle && file, false, EntryAction::Open(OpenWith::Choose));
+        button(ui, (icon::PENCIL_SIMPLE, "Edit in Text Editor", "F4"), idle && file, false, EntryAction::Open(OpenWith::Editor));
+        theme::menu_separator(ui);
+        button(ui, (icon::EXPORT, "Extract Selected To...", ""), idle && count > 0, false, EntryAction::ExtractSelected);
+        theme::menu_separator(ui);
+        button(ui, (icon::CURSOR_TEXT, "Rename...", "F2"), edit && count == 1, true, EntryAction::Rename);
+        button(ui, (icon::TRASH, "Delete...", "Del"), edit && count > 0, true, EntryAction::Delete);
+        button(ui, (icon::FILE_PLUS, "Add Files...", ""), edit, true, EntryAction::AddFiles);
+        button(ui, (icon::FOLDER_PLUS, "Add Folder...", ""), edit, true, EntryAction::AddFolder);
+        theme::menu_separator(ui);
+        button(ui, (icon::INFO, "Info", "Alt+Enter"), true, false, EntryAction::Info);
         action
     }
 
@@ -316,7 +323,7 @@ impl RustyRarApp {
                     self.filter.clear();
                 }
             }
-            EntryAction::Info => self.show_info = true,
+            EntryAction::Info => self.show_info = !self.show_info,
             EntryAction::ExtractSelected if !selected.is_empty() => {
                 if let Some(dir) = dialogs::pick_folder_dialog("Select Extract Folder") {
                     self.start(Job::Extract {
@@ -361,7 +368,7 @@ impl RustyRarApp {
     }
 
     fn entry_keys(&mut self, ctx: &egui::Context) {
-        if self.edit_dialog.is_some() || ctx.memory(|m| m.focused().is_some()) {
+        if theme::menu_open(ctx) || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
         let key = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
@@ -405,46 +412,80 @@ impl RustyRarApp {
         let (mut clicked, mut menu_on, mut dragged, mut action) = (None, None, None, None);
         let (mut opened, mut sort) = (None, None);
         ui.style_mut().interaction.selectable_labels = false;
+        // Lines between the columns only show up under the mouse.
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 1.0);
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        // A narrow window shows the more important columns.
+        let shown: &[usize] = if ui.available_width() < 860.0 {
+            &[0, 1, 2, 5]
+        } else {
+            &[0, 1, 2, 3, 4, 5, 6]
+        };
+        // Names get the space that the other columns leave.
+        let widths_id = egui::Id::new(("column widths", shown.len()));
+        let others: f32 = ui
+            .data(|d| d.get_temp::<Vec<f32>>(widths_id))
+            .unwrap_or_else(|| shown.iter().map(|c| WIDTHS[*c]).collect())[1..]
+            .iter()
+            .sum();
+        let spacing = ui.spacing();
+        let gaps = spacing.item_spacing.x * (shown.len() - 1) as f32 + spacing.scroll.allocated_width();
+        let name_width = (ui.available_width() - others - gaps - 1.0).max(180.0);
         ScrollArea::horizontal().auto_shrink([false; 2]).show(ui, |ui| {
-            TableBuilder::new(ui)
-                .striped(true)
+            let mut table = TableBuilder::new(ui)
+                .id_salt(shown.len())
+                .striped(false)
                 .resizable(true)
                 .sense(sense)
                 .drag_to_scroll(false)
                 .auto_shrink([false; 2])
                 .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::initial(430.0).at_least(120.0).clip(true))
-                .columns(Column::initial(84.0).at_least(40.0).clip(true), 4)
-                .column(Column::initial(125.0).at_least(40.0).clip(true))
-                .column(Column::initial(90.0).at_least(40.0).clip(true))
-                .header(22.0, |mut header| {
-                    for (column, title) in COLUMNS.into_iter().enumerate() {
+                .column(Column::exact(name_width).resizable(false));
+            for column in &shown[1..] {
+                table = table.column(Column::initial(WIDTHS[*column]).at_least(40.0).clip(true));
+            }
+            table
+                .header(30.0, |mut header| {
+                    for &column in shown {
+                        let title = COLUMNS[column];
                         let arrow = match view.look.sort {
-                            (c, false) if c == column => " ▲",
-                            (c, true) if c == column => " ▼",
+                            (c, false) if c == column => icon::CARET_UP,
+                            (c, true) if c == column => icon::CARET_DOWN,
                             _ => "",
                         };
                         header.col(|ui| {
-                            let title = RichText::new(format!("{title}{arrow}")).strong();
+                            let title = theme::muted(ui, format!("{title} {arrow}"));
                             if ui.add(egui::Button::new(title).frame(false)).clicked() {
                                 sort = Some(column);
                             }
                         });
                     }
                 })
-                .body(|body| {
-                    body.rows(21.0, view.rows.len(), |mut row| {
+                .body(|mut body| {
+                    let widths = body.widths().to_vec();
+                    body.ui_mut().data_mut(|d| d.insert_temp(widths_id, widths));
+                    body.rows(30.0, view.rows.len(), |mut row| {
                         let index = row.index();
                         let selected = view.selected.contains(&index);
                         row.set_selected(selected);
-                        for text in columns(&view.rows[index], &listing.entries) {
+                        let line = &view.rows[index];
+                        let entry = line.entry.map(|i| &listing.entries[i]);
+                        let texts = columns(line, entry);
+                        for &column in shown {
+                            let text = &texts[column];
                             row.col(|ui| {
-                                if selected {
-                                    // The accent color is hard to read on itself.
-                                    let strong = ui.visuals().widgets.active.fg_stroke.color;
-                                    ui.visuals_mut().override_text_color = Some(strong);
+                                if column == 0 {
+                                    ui.add_space(4.0);
+                                    let (glyph, color) = theme::file_icon(&line.name, line.is_dir, dark);
+                                    theme::show_icon(ui, glyph, 18.0, color, true);
+                                    if entry.is_some_and(|e| e.encrypted) {
+                                        theme::show_icon(ui, icon::LOCK_SIMPLE, 13.0, p.warn, true);
+                                    }
                                 }
-                                ui.add(egui::Label::new(text).truncate());
+                                let color = if column == 0 || selected { p.text } else { p.muted };
+                                ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
                             });
                         }
                         let response = row.response();
@@ -536,65 +577,52 @@ impl RustyRarApp {
         let archive = listing.archive_path.clone();
         let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let title = match &dialog {
-            EditDialog::Rename { .. } => "Rename",
-            EditDialog::Delete(_) => "Delete",
-            EditDialog::Add { .. } => "Add to Archive",
-            EditDialog::Run(_) => "Open Program",
+            EditDialog::Rename { .. } => ("Rename", icon::CURSOR_TEXT),
+            EditDialog::Delete(_) => ("Delete", icon::TRASH),
+            EditDialog::Add { .. } => ("Add to Archive", icon::FILE_PLUS),
+            EditDialog::Run(_) => ("Open Program", icon::WARNING),
         };
-        let mut open = true;
         let (mut go, mut cancel, mut new_archive) = (false, false, false);
-        egui::Window::new(title)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_max_width(480.0);
-                let (label, ready) = match &mut dialog {
-                    EditDialog::Rename { from, to } => {
-                        ui.label("New name, with the folder it is in:");
-                        let edit = ui.add(egui::TextEdit::singleline(to).desired_width(440.0));
-                        go = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if ui.memory(|m| m.focused().is_none()) {
-                            edit.request_focus();
-                        }
-                        ("Rename", !to.trim().is_empty() && to != from)
+        let closed = theme::dialog(ctx, title.0, title.1, 460.0, true, |ui| {
+            let (label, ready) = match &mut dialog {
+                EditDialog::Rename { from, to } => {
+                    ui.label("New name, with the folder it is in:");
+                    let edit = ui.add(theme::input(to).desired_width(f32::INFINITY));
+                    go = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.memory(|m| m.focused().is_none()) {
+                        edit.request_focus();
                     }
-                    EditDialog::Delete(paths) => {
-                        ui.label(format!("Delete this from {name}? It cannot be undone."));
-                        list(ui, paths.iter().map(String::as_str));
-                        ("Delete", true)
-                    }
-                    EditDialog::Run(path) => {
-                        ui.label(RichText::new(path.as_str()).strong());
-                        ui.label("This file can run a program and change your computer. Open it only if you trust the archive.");
-                        ("Open", true)
-                    }
-                    EditDialog::Add { inputs, folder } => {
-                        ui.label(format!("Add to {name}:"));
-                        list(ui, inputs.iter().map(|p| p.to_string_lossy()));
-                        ui.horizontal(|ui| {
-                            ui.label("Folder in the archive:");
-                            ui.add(
-                                egui::TextEdit::singleline(folder)
-                                    .hint_text("top level")
-                                    .desired_width(280.0),
-                            );
-                        });
-                        ("Add", true)
-                    }
-                };
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    go |= ui.add_enabled(ready && !busy, egui::Button::new(label)).clicked();
-                    go &= ready && !busy;
-                    if matches!(dialog, EditDialog::Add { .. }) {
-                        new_archive = ui.button("New Archive Instead...").clicked();
-                    }
-                    cancel = ui.button("Cancel").clicked();
-                });
+                    ("Rename", !to.trim().is_empty() && to != from)
+                }
+                EditDialog::Delete(paths) => {
+                    ui.label(format!("Delete this from {name}? It cannot be undone."));
+                    list(ui, paths.iter().map(String::as_str));
+                    ("Delete", true)
+                }
+                EditDialog::Run(path) => {
+                    ui.add(egui::Label::new(semi(path.as_str())).wrap());
+                    ui.label("This file can run a program and change your computer. Open it only if you trust the archive.");
+                    ("Open", true)
+                }
+                EditDialog::Add { inputs, folder } => {
+                    ui.label(format!("Add to {name}:"));
+                    list(ui, inputs.iter().map(|p| p.to_string_lossy()));
+                    ui.label("Folder in the archive");
+                    ui.add(theme::input(folder).hint_text("Top level").desired_width(f32::INFINITY));
+                    ("Add", true)
+                }
+            };
+            theme::footer(ui, |ui| {
+                let risky = matches!(dialog, EditDialog::Delete(_) | EditDialog::Run(_));
+                let button = if risky { theme::danger } else { theme::primary };
+                go |= button(ui, label, ready && !busy);
+                go &= ready && !busy;
+                if matches!(dialog, EditDialog::Add { .. }) {
+                    new_archive = theme::secondary(ui, "New Archive Instead...");
+                }
+                cancel = theme::secondary(ui, "Cancel");
             });
-        cancel |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
         if new_archive {
             if let EditDialog::Add { inputs, .. } = dialog {
                 self.create_inputs = inputs;
@@ -620,7 +648,7 @@ impl RustyRarApp {
                 },
             };
             self.start(Job::Edit { archive, edit });
-        } else if open && !cancel {
+        } else if !closed && !cancel {
             self.edit_dialog = Some(dialog);
         }
     }
@@ -629,18 +657,18 @@ impl RustyRarApp {
 fn list(ui: &mut egui::Ui, items: impl ExactSizeIterator<Item = impl AsRef<str>>) {
     const SHOWN: usize = 8;
     let more = items.len().saturating_sub(SHOWN);
-    for item in items.take(SHOWN) {
-        ui.add(egui::Label::new(RichText::new(item.as_ref()).small().strong()).truncate());
-    }
-    if more > 0 {
-        ui.label(RichText::new(format!("and {more} more")).small());
-    }
+    theme::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for item in items.take(SHOWN) {
+            ui.add(egui::Label::new(item.as_ref()).truncate());
+        }
+        if more > 0 {
+            ui.label(theme::muted(ui, format!("and {more} more")));
+        }
+    });
 }
 
-fn columns(row: &Row, entries: &[ArchiveEntry]) -> [String; 7] {
-    let entry = row.entry.map(|i| &entries[i]);
-    let icon = if row.is_dir { "📁" } else { "📄" };
-    let lock = if entry.is_some_and(|e| e.encrypted) { " 🔒" } else { "" };
+fn columns(row: &Row, entry: Option<&ArchiveEntry>) -> [String; 7] {
     let bytes = |n: u64| if row.is_dir && n == 0 { String::new() } else { fmt_bytes(n) };
     let packed = match entry {
         Some(e) if !e.is_dir && e.compressed_size.is_none() => String::new(),
@@ -648,7 +676,7 @@ fn columns(row: &Row, entries: &[ArchiveEntry]) -> [String; 7] {
     };
     let modified = entry.and_then(|e| e.modified.as_deref()).unwrap_or("");
     [
-        format!("{icon} {}{lock}", row.name),
+        row.name.clone(),
         bytes(row.size),
         kind(row),
         packed,
@@ -731,46 +759,50 @@ fn exact(bytes: u64) -> String {
 }
 
 impl RustyRarApp {
+    /// The pane on the right.
     pub fn draw_info(&mut self, ctx: &egui::Context) {
         if !self.show_info {
             return;
         }
-        let mut open = true;
-        let table = |ui: &mut egui::Ui, id: &str, facts: Vec<(&'static str, String)>| {
-            egui::Grid::new(id).num_columns(2).spacing([16.0, 5.0]).show(ui, |ui| {
+        let facts = |ui: &mut egui::Ui, title: &str, facts: Vec<(&'static str, String)>| {
+            theme::section(ui, title);
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 9.0;
                 for (name, value) in facts {
-                    ui.label(RichText::new(name).weak());
-                    ui.add(egui::Label::new(value).wrap());
-                    ui.end_row();
-                }
-            });
-        };
-        egui::Window::new("Info")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(460.0)
-            .show(ctx, |ui| match &self.listing {
-                Some(listing) => {
-                    ui.strong("Archive");
-                    table(ui, "archive_info", archive_facts(listing, self.view.editable));
-                    if self.view.selected_count() > 0 {
-                        ui.separator();
-                        ui.strong("Selection");
-                        table(ui, "selection_info", selection_facts(&self.view, &listing.entries));
-                    }
-                }
-                None => {
-                    ui.strong(format!("RustyRAR {APP_VERSION}"));
-                    ui.label("Opens ZIP, RAR, 7Z, TAR, TAR.GZ, TAR.ZST, GZ, and ZST. Creates and changes ZIP, 7Z, and TAR archives.");
-                    ui.label(RichText::new("Open an archive to see its details here.").weak());
-                    ui.horizontal(|ui| {
-                        ui.hyperlink_to("Project page", GITHUB_URL);
-                        ui.label("— based on");
-                        ui.hyperlink_to("RustyRAR by Sujalx7", ORIGINAL_URL);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(theme::muted(ui, name));
+                        ui.add(egui::Label::new(value).wrap());
                     });
                 }
             });
-        self.show_info = open;
+        };
+        let p = theme::of(ctx.style().visuals.dark_mode);
+        egui::SidePanel::right("info")
+            .frame(Frame::none().fill(p.chrome).inner_margin(Margin::same(14.0)))
+            .default_width(290.0)
+            .width_range(230.0..=460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(semi("Info").size(17.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::icon_button(ui, icon::X, "Close").clicked() {
+                            self.show_info = false;
+                        }
+                    });
+                });
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match &self.listing {
+                    Some(listing) => {
+                        if self.view.selected_count() > 0 {
+                            facts(ui, "Selection", selection_facts(&self.view, &listing.entries));
+                        }
+                        facts(ui, "Archive", archive_facts(listing, self.view.editable));
+                    }
+                    None => {
+                        ui.label(theme::muted(ui, "Open an archive to see its details here."));
+                    }
+                });
+            });
     }
 }
 

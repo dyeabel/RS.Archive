@@ -1,6 +1,7 @@
 //! Files of an archive that are open in other programs, and saving their changes back.
 
 use super::*;
+use theme::{icon, semi};
 use rustyrar_core::sanitize_extract_path;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
@@ -240,47 +241,37 @@ impl RustyRarApp {
     }
 
     /// Ask what to do with a changed file.
-    pub fn draw_opened(&mut self, ctx: &egui::Context, busy: bool) {
-        if self.saving.is_some() || self.prompt.is_some() {
-            return;
+    pub fn draw_opened(&mut self, ctx: &egui::Context, busy: bool) -> bool {
+        if self.saving.is_some() {
+            return false;
         }
         let Some(index) = self.opened.iter().position(OpenedFile::asks) else {
-            return;
+            return false;
         };
         let file = &mut self.opened[index];
         let archive = file.archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (mut save, mut copy, mut discard) = (false, false, false);
-        egui::Window::new("Changed File")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_max_width(460.0);
-                ui.label(RichText::new(&file.entry).strong());
+        theme::dialog(ctx, "Changed File", icon::FLOPPY_DISK, 480.0, false, |ui| {
+            ui.add(egui::Label::new(semi(&file.entry)).wrap());
+            if file.editable {
+                ui.label(format!("This file was changed. Save it back to {archive}?"));
+            } else {
+                ui.label(format!("This file was changed, but {archive} cannot be changed. You can keep a copy."));
+            }
+            if let Some(e) = &file.error {
+                theme::note(ui, icon::WARNING_CIRCLE, theme::palette(ui).error, &format!("It was not saved: {e}"));
+            }
+            if file.editable {
+                theme::switch_row(ui, "Save later changes without asking", "Only for this file", &mut file.auto);
+            }
+            theme::footer(ui, |ui| {
                 if file.editable {
-                    ui.label(format!("This file was changed. Save it back to {archive}?"));
-                } else {
-                    ui.label(format!("This file was changed, but {archive} cannot be changed. You can keep a copy."));
+                    save = theme::primary(ui, "Save to Archive", !busy);
                 }
-                if let Some(e) = &file.error {
-                    ui.label(RichText::new(format!("It was not saved: {e}")).color(ERROR_COLOR));
-                }
-                if file.editable {
-                    ui.checkbox(&mut file.auto, "Save later changes of this file without asking");
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if file.editable {
-                        let button = egui::Button::new(RichText::new("Save to Archive").color(Color32::WHITE)).fill(ACCENT);
-                        save = ui.add_enabled(!busy, button).clicked();
-                    }
-                    copy = ui.button("Save a Copy...").clicked();
-                    discard = ui
-                        .button("Do Not Save")
-                        .on_hover_text("Asks again after the next change.")
-                        .clicked();
-                });
+                copy = theme::secondary(ui, "Save a Copy...");
+                discard = theme::secondary(ui, "Do Not Save");
             });
+        });
         if save {
             self.save_back(index);
         } else if copy {
@@ -301,46 +292,47 @@ impl RustyRarApp {
             file.changed = false;
             file.error = None;
         }
+        true
     }
 
     /// Closing would cut other programs off from the archive, so ask first.
-    pub fn draw_closing(&mut self, ctx: &egui::Context) {
+    pub fn draw_closing(&mut self, ctx: &egui::Context) -> bool {
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.opened.iter().any(OpenedFile::matters) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask_close = true;
         }
         if !self.ask_close {
-            return;
+            return false;
         }
         let (mut close, mut stay) = (false, false);
-        egui::Window::new("Close RustyRAR?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_max_width(460.0);
-                ui.label("These files were opened from an archive. Their temporary copies will be deleted, so save and close them in the other program first:");
+        let closed = theme::dialog(ctx, "Close RustyRAR?", icon::WARNING, 480.0, true, |ui| {
+            let p = theme::palette(ui);
+            ui.label("These files were opened from an archive. Their temporary copies will be deleted, so save and close them in the other program first.");
+            theme::card(ui, |ui| {
                 for file in self.opened.iter().filter(|f| f.matters()).take(12) {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("• {}", file.name())).strong());
+                        let (glyph, color) = theme::file_icon(&file.name(), false, ui.visuals().dark_mode);
+                        theme::show_icon(ui, glyph, 17.0, color, true);
+                        ui.label(semi(file.name()));
                         if file.unsaved() {
-                            ui.label(RichText::new("has changes that are not in the archive").color(ERROR_COLOR));
+                            ui.label(RichText::new("not saved in the archive").small().color(p.error));
                         }
                     });
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    stay = ui.button("Keep Open").clicked();
-                    close = ui.button("Close RustyRAR").clicked();
-                });
             });
-        if stay {
+            theme::footer(ui, |ui| {
+                stay = theme::primary(ui, "Keep Open", true);
+                close = theme::secondary(ui, "Close RustyRAR");
+            });
+        });
+        if stay || closed {
             self.ask_close = false;
         }
         if close {
             self.closing = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        true
     }
 }
 

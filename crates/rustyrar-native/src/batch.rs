@@ -1,6 +1,7 @@
 //! Extracting several archives in one go.
 
 use super::*;
+use theme::{icon, semi};
 use rustyrar_core::{archive_folder_stem, first_volume};
 
 pub struct Item {
@@ -181,75 +182,63 @@ impl RustyRarApp {
         let Some(mut batch) = self.batch.take() else {
             return;
         };
-        let mut open = true;
         let mut start = None;
-        egui::Window::new("Extract Several Archives")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(620.0)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Add Archives...").clicked() {
-                            batch.add(dialogs::open_archives_dialog());
+        let closed = theme::dialog(ctx, "Extract Several Archives", icon::STACK, 600.0, true, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                theme::card(ui, |ui| {
+                    theme::row(ui, "Extract to", "Each archive gets a new folder of its own", |ui| {
+                        let mut elsewhere = batch.into.is_some();
+                        let choices = [(false, "Next to each"), (true, "One place...")];
+                        if theme::segmented(ui, &mut elsewhere, &choices) {
+                            batch.into = elsewhere
+                                .then(|| dialogs::pick_folder_dialog("Select Extract Folder"))
+                                .flatten();
                         }
+                    });
+                    if let Some(dir) = &batch.into {
+                        ui.label(theme::muted(ui, dir.display().to_string()));
+                    }
+                    theme::row(ui, "Password", "If the archives need one", |ui| {
+                        ui.add(theme::input(&mut batch.password).password(true).desired_width(170.0));
+                    });
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(semi(format!("{} archives", batch.items.len())));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
                         if ui.button("Clear").clicked() {
                             batch.items.clear();
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Extract:");
-                        if ui.radio(batch.into.is_none(), "next to each archive").clicked() {
-                            batch.into = None;
-                        }
-                        let label = match &batch.into {
-                            Some(dir) => format!("into {}", dir.display()),
-                            None => "into a folder...".to_owned(),
-                        };
-                        if ui.radio(batch.into.is_some(), label).clicked() {
-                            batch.into = dialogs::pick_folder_dialog("Select Extract Folder")
-                                .or(batch.into.take());
+                        if ui.button(format!("{}  Add", icon::FILE_PLUS)).clicked() {
+                            batch.add(dialogs::open_archives_dialog());
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Password (if needed):");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut batch.password)
-                                .password(true)
-                                .desired_width(220.0),
-                        );
-                    });
                 });
-                ui.label(RichText::new("Each archive gets a new folder of its own.").small().weak());
-                ui.separator();
-                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    for item in &batch.items {
-                        let name = item.archive.file_name().unwrap_or_default().to_string_lossy();
-                        ui.horizontal_wrapped(|ui| {
-                            let (icon, color, text) = match &item.result {
-                                None => ("•", Color32::GRAY, ""),
-                                Some(Ok(text)) => ("✔", OK_COLOR, text.as_str()),
-                                Some(Err(text)) => ("✖", ERROR_COLOR, text.as_str()),
-                            };
-                            ui.label(RichText::new(icon).color(color));
-                            ui.label(RichText::new(name).strong())
-                                .on_hover_text(item.archive.display().to_string());
-                            ui.label(RichText::new(text).color(color).small());
-                        });
-                    }
-                });
-                ui.separator();
+            });
+            ScrollArea::vertical().max_height((theme::room(ui) - 180.0).clamp(90.0, 300.0)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if batch.items.is_empty() {
+                    ui.label(theme::muted(ui, "Add archives, or drop them on the window."));
+                }
+                for item in &batch.items {
+                    let name = item.archive.file_name().unwrap_or_default().to_string_lossy();
+                    let path = item.archive.display().to_string();
+                    window::draw_result(ui, &name, Some(path), item.result.as_ref());
+                }
+            });
+            theme::footer(ui, |ui| {
                 let tried = batch.items.iter().any(|i| i.result.is_some());
-                let label = if tried { "Retry Failed" } else { "Extract All" };
                 let job = batch.job().filter(|_| !busy);
-                let button = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT);
-                if ui.add_enabled(job.is_some(), button).clicked() {
+                let label = if tried { "Retry Failed" } else { "Extract All" };
+                if theme::primary(ui, label, job.is_some()) {
                     start = job;
                 }
             });
+        });
         // Results of a running batch still have to arrive.
-        if open || busy {
+        if !closed || busy {
             self.batch = Some(batch);
         }
         if let Some(job) = start {

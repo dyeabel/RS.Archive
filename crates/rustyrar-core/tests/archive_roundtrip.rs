@@ -106,6 +106,13 @@ fn zip_aes256_password_protection() {
     )
     .unwrap();
 
+    // Only the content is secret.
+    let listing = list_archive(&archive_path, None).unwrap();
+    let config = listing.entries.iter().find(|e| e.name == "config.json").unwrap();
+    assert!(config.encrypted && config.modified.is_some());
+    let real = fs::metadata(tmp.path().join("project/config.json")).unwrap().len();
+    assert_eq!(config.size, real);
+
     let out_bad = tmp.path().join("bad");
     let err = extract_archive(
         &ExtractOptions {

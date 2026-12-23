@@ -62,25 +62,19 @@ pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
                     Some(entry.crc32()),
                 ));
             } else {
-                let name = match archive.name_for_index(i) {
-                    Some(Ok(n)) => n.into_owned(),
-                    _ => String::new(),
-                };
-                if let Ok(norm) = normalize_archive_entry_path(&name) {
-                    if !norm.is_empty() {
-                        entries.push(make_entry(
-                            &norm,
-                            name.ends_with('/'),
-                            0,
-                            None,
-                            None,
-                            true,
-                            Some("Encrypted".to_owned()),
-                            None,
-                        )?);
-                    }
-                }
-                continue;
+                // Everything but the content is readable without the password.
+                let entry = archive.by_index_raw(i)?;
+                meta = Some((
+                    entry.name()?.into_owned(),
+                    entry.is_dir(),
+                    entry.size(),
+                    Some(entry.compressed_size()),
+                    format_zip_time(entry.last_modified()),
+                    true,
+                    Some(format!("{:?}", entry.compression())),
+                    // Some encrypted entries leave it out.
+                    Some(entry.crc32()).filter(|crc| *crc != 0),
+                ));
             }
         }
 

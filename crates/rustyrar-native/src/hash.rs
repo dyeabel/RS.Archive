@@ -1,6 +1,7 @@
 //! CRC-32 and SHA-256 of files.
 
 use super::*;
+use theme::{icon, semi};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
@@ -73,7 +74,7 @@ pub fn run(inputs: &[PathBuf], env: &JobEnv) -> Result<Vec<HashRow>, RustyRarErr
 }
 
 pub fn draw(ui: &mut egui::Ui, rows: &[HashRow]) {
-    if ui.button("Copy All").clicked() {
+    if ui.button(format!("{}  Copy All", icon::COPY)).clicked() {
         let text: String = rows
             .iter()
             .map(|r| match &r.sums {
@@ -83,23 +84,30 @@ pub fn draw(ui: &mut egui::Ui, rows: &[HashRow]) {
             .collect();
         ui.output_mut(|o| o.copied_text = text);
     }
-    ui.separator();
     // Long lists stay fast: only what is visible is drawn.
-    let height = ui.text_style_height(&egui::TextStyle::Body) * 3.0 + 16.0;
-    ScrollArea::vertical().auto_shrink([false, true]).show_rows(ui, height, rows.len(), |ui, range| {
+    const HEIGHT: f32 = 74.0;
+    let room = ui.available_height().min(theme::room(ui));
+    ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show_rows(ui, HEIGHT, rows.len(), |ui, range| {
         for row in &rows[range] {
-            ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
-                ui.set_min_height(height);
+            let size = Vec2::new(ui.available_width(), HEIGHT);
+            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(size);
+                ui.spacing_mut().item_spacing.y = 2.0;
                 let name = row.path.file_name().unwrap_or(row.path.as_os_str()).to_string_lossy();
-                ui.add(egui::Label::new(RichText::new(format!("{name}  ({})", fmt_bytes(row.size))).strong()).truncate())
-                    .on_hover_text(row.path.display().to_string());
+                ui.horizontal(|ui| {
+                    let (glyph, color) = theme::file_icon(&name, false, ui.visuals().dark_mode);
+                    theme::show_icon(ui, glyph, 17.0, color, true);
+                    ui.label(semi(&*name)).on_hover_text(row.path.display().to_string());
+                    ui.label(theme::muted(ui, fmt_bytes(row.size)));
+                });
                 match &row.sums {
                     Ok((crc, sha)) => {
-                        ui.label(RichText::new(format!("CRC-32   {crc}")).monospace());
-                        ui.add(egui::Label::new(RichText::new(format!("SHA-256  {sha}")).monospace()).truncate());
+                        for (kind, sum) in [("CRC-32 ", crc), ("SHA-256", sha)] {
+                            ui.add(egui::Label::new(RichText::new(format!("{kind}  {sum}")).monospace()).truncate());
+                        }
                     }
                     Err(e) => {
-                        ui.label(RichText::new(e).color(ERROR_COLOR));
+                        ui.label(RichText::new(e).color(theme::palette(ui).error));
                     }
                 }
             });

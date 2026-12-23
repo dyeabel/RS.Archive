@@ -52,9 +52,3 @@ pub fn pick_program_dialog() -> Option<PathBuf> {
     let dialog = dialog.add_filter("Programs", &["exe", "com", "bat", "cmd"]);
     dialog.pick_file()
 }
-
-pub fn pick_rar_exe_dialog() -> Option<PathBuf> {
-    FileDialog::new()
-        .set_title("Select the external Rar executable")
-        .pick_file()
-}
