@@ -1,15 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use rustyrar_desktop::StartupAction;
+use rsarchive_desktop::StartupAction;
 use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     // Support direct Explorer context menu actions inside the desktop GUI with live progress:
-    //   rustyrar-desktop.exe extract --here <archive>
-    //   rustyrar-desktop.exe extract --to-folder <archive>
-    //   rustyrar-desktop.exe create <output.zip> <input...>
+    //   rsarchive-desktop.exe extract --here <archive>
+    //   rsarchive-desktop.exe extract --to-folder <archive>
+    //   rsarchive-desktop.exe create <output.zip> <input...>
     if args.len() >= 3 {
         match args[1].as_str() {
             "extract" => {
@@ -26,17 +26,17 @@ fn main() {
                         archive_path: args[2].clone(),
                     }
                 };
-                rustyrar_desktop::run_with_action(None, Some(action));
+                rsarchive_desktop::run_with_action(None, Some(action));
                 return;
             }
             "create" if args.len() >= 4 => {
                 let action = StartupAction::CreateZip {
-                    output_path: rustyrar_core::unique_path(args[2].as_ref())
+                    output_path: rsarchive_core::unique_path(args[2].as_ref())
                         .to_string_lossy()
                         .into_owned(),
                     inputs: args[3..].to_vec(),
                 };
-                rustyrar_desktop::run_with_action(None, Some(action));
+                rsarchive_desktop::run_with_action(None, Some(action));
                 return;
             }
             _ => {}
@@ -49,5 +49,5 @@ fn main() {
         .map(PathBuf::from)
         .filter(|p| p.exists());
 
-    rustyrar_desktop::run_with_action(startup, None);
+    rsarchive_desktop::run_with_action(startup, None);
 }

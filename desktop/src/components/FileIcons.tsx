@@ -28,7 +28,7 @@ const FORMAT_TONES: Record<string, PaletteTone> = {
   bin: { body: "#e2e8f0", deep: "#94a3b8", band: "#475569", ink: "#ffffff", label: "BIN" },
 };
 
-export function RustyRarMark({ size = 20 }: { size?: number }) {
+export function AppMark({ size = 20 }: { size?: number }) {
   return (
     <img
       src="/icon.png"

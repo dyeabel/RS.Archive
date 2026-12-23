@@ -1,4 +1,4 @@
-# RustyRAR Brand Guidelines v1.0
+# RS.Archive Brand Guidelines v1.0
 
 ## Quick Reference
 - **Primary Color:** `#C2410C` (Light) / `#FB923C` (Dark) — Rust Signal Orange (aligned with Arke)
@@ -39,7 +39,8 @@
 - Sentence case everywhere. No tracked-out uppercase section headers, no exclamation marks in UI copy, no ellipses except on commands that open a dialog before acting (`Extract to…`, `New archive…`).
 
 ## 3. Logo & Mark
-- Flat geometric archive-box mark with interlocking rust band and zipper latch, rendered in solid monochrome or Rust Signal `#C2410C` / `#FB923C` without gradients, glows, or drop-shadows.
+- White `>/<` on a rounded square with an orange to crimson gradient: brackets that press the content together. A small gold gear sits in the lower right corner; at 32 px and below it is only a dot.
+- Sources: `design-system/rsarchive/icon.svg` and `icon-small.svg` (32 px and below).
 
 ## 4. Voice & Tone
 - **We Are:** Crisp, factual, responsive, predictable.

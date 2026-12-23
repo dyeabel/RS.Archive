@@ -1,5 +1,5 @@
 [package]
-name = "rustyrar-desktop"
+name = "rsarchive-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-rustyrar-core = { path = "../../crates/rustyrar-core" }
+rsarchive-core = { path = "../../crates/rsarchive-core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-drag = "2"

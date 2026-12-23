@@ -400,7 +400,7 @@ export function ArchiveTable({
                         />
                         <CtxItem
                           icon={<PackagePlus className="size-4" />}
-                          label="Compress with RustyRAR…"
+                          label="Compress with RS.Archive…"
                           onSelect={onCreateFromDiskSelection}
                         />
                       </ContextMenu.Group>

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>RustyRAR — Fast, memory-safe archive manager for Windows</title>
+  <title>RS.Archive — Fast, memory-safe archive manager for Windows</title>
   <meta name="description" content="Open, browse, preview, extract, and pack .zip, .rar, .7z, .tar.gz, and .zst archives on Windows. Written in Rust with Tauri v2, zero ads, and one-click updates.">
   <link rel="icon" type="image/png" href="assets/logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13,16 +13,16 @@
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="#top" aria-label="RustyRAR home">
+    <a class="brand" href="#top" aria-label="RS.Archive home">
       <img src="assets/logo.png" width="28" height="28" alt="">
-      <span>RustyRAR</span>
+      <span>RS.Archive</span>
     </a>
     <nav aria-label="Primary">
       <a href="#formats">Formats</a>
       <a href="#cli">CLI</a>
       <a href="#faq">FAQ</a>
-      <a id="nav-version" href="https://github.com/dyeabel/Rustyrar/releases/latest">v0.5.0</a>
-      <a class="gh-link" href="https://github.com/dyeabel/Rustyrar" aria-label="GitHub repository">
+      <a id="nav-version" href="https://github.com/dyeabel/RS.Archive/releases/latest">v0.6.0</a>
+      <a class="gh-link" href="https://github.com/dyeabel/RS.Archive" aria-label="GitHub repository">
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
           <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
         </svg>
@@ -37,29 +37,29 @@
       <div class="hero-copy">
         <h1>Extract and pack archives without freezing or ads.</h1>
         <p class="lead">
-          RustyRAR is a fast, memory-safe archive manager for Windows written in Rust.
+          RS.Archive is a fast, memory-safe archive manager for Windows written in Rust.
           Inspect <code>.rar</code>, <code>.zip</code>, <code>.7z</code>, <code>.tar.gz</code>, and <code>.zst</code> files with zero popups, zero telemetry, and a compact extraction box.
         </p>
 
-        <div class="install" role="region" aria-label="Install RustyRAR">
+        <div class="install" role="region" aria-label="Install RS.Archive">
           <div class="tabs" role="tablist" aria-label="Install method">
             <button role="tab" type="button" class="tab is-active" aria-selected="true" data-tab="installer">Installer</button>
             <button role="tab" type="button" class="tab" aria-selected="false" data-tab="cli">Portable CLI</button>
             <button role="tab" type="button" class="tab" aria-selected="false" data-tab="source">From source</button>
           </div>
           <div class="command">
-            <code id="install-cmd">iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\RustyRAR-Setup.exe</code>
+            <code id="install-cmd">iwr "https://github.com/dyeabel/RS.Archive/releases/latest/download/RS.Archive-v0.6.0-windows-x64-setup.exe" -OutFile RS.Archive-Setup.exe; .\RS.Archive-Setup.exe</code>
             <button type="button" class="copy-btn" id="copy-btn">Copy</button>
           </div>
           <p class="hint" id="install-hint">
-            Or download <a id="direct-installer" href="https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-setup.exe">RustyRAR-v0.5.0-windows-x64-setup.exe</a> directly (6.5 MB, no admin needed) ·
-            <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>
+            Or download <a id="direct-installer" href="https://github.com/dyeabel/RS.Archive/releases/latest/download/RS.Archive-v0.6.0-windows-x64-setup.exe">RS.Archive-v0.6.0-windows-x64-setup.exe</a> directly (6.5 MB, no admin needed) ·
+            <a href="https://github.com/dyeabel/RS.Archive/releases/latest/download/SHA256SUMS.txt">SHA-256</a>
           </p>
         </div>
       </div>
 
       <figure class="hero-media">
-        <img src="assets/extract-box.png" width="484" height="364" alt="RustyRAR standalone compact extraction box extracting a 960 MB ZIP archive with live ETA, speed, Pause, Background, and Cancel controls">
+        <img src="assets/extract-box.png" width="484" height="364" alt="RS.Archive standalone compact extraction box extracting a 960 MB ZIP archive with live ETA, speed, Pause, Background, and Cancel controls">
         <figcaption>Right-click any archive in Windows Explorer to extract in a compact box without opening the full window behind it.</figcaption>
       </figure>
     </section>
@@ -139,7 +139,7 @@
       <div>
         <h2>Where it does not</h2>
         <p>
-          <strong>Creating <code>.rar</code> files.</strong> RAR compression is proprietary. RustyRAR browses, previews, tests, and extracts <code>.rar</code> archives (including password-protected ones), and recommends <code>.7z</code> or <code>.zip</code> when creating new archives.
+          <strong>Creating <code>.rar</code> files.</strong> RAR compression is proprietary. RS.Archive browses, previews, tests, and extracts <code>.rar</code> archives (including password-protected ones), and recommends <code>.7z</code> or <code>.zip</code> when creating new archives.
         </p>
         <p>
           <strong>Beating WinRAR on single-file <code>.rar</code> creation or extraction.</strong> WinRAR ships decades of hand-tuned assembly SIMD code. For single-file <code>.zip</code> Deflate or reference UnRAR extraction, speeds depend on the underlying codec; for multi-threaded speed, pick <code>.zst</code>.
@@ -151,7 +151,7 @@
     <section class="see">
       <h2>Browse inside, or extract in a small box</h2>
       <figure class="full-shot">
-        <img src="assets/hero.png" width="1256" height="788" alt="RustyRAR full archive browser showing ZIP entries, packed sizes, compression ratio bars, archive scope filters, and action toolbar">
+        <img src="assets/hero.png" width="1256" height="788" alt="RS.Archive full archive browser showing ZIP entries, packed sizes, compression ratio bars, archive scope filters, and action toolbar">
         <figcaption>Full explorer: folder tree, compression ratio bars, Quick Look preview, archive scope filters, and drag-and-drop in or out.</figcaption>
       </figure>
       <div class="see-pair">
@@ -198,7 +198,7 @@
     <!-- CLI Split Section -->
     <section class="cli" id="cli">
       <div class="cli-copy">
-        <h2><code>rustyrar.exe</code> for your terminal</h2>
+        <h2><code>rsarchive.exe</code> for your terminal</h2>
         <p class="cli-lead">
           Included in the installer alongside the desktop app. Zero WebView2 dependency, ideal for scripts, batch jobs, and quick PowerShell work.
         </p>
@@ -207,23 +207,23 @@
           <li>Compress folders with Store, Fast, Normal, or Maximum levels and optional AES-256 passwords.</li>
           <li>Verify CRC integrity or extract directly into the current folder or a subfolder.</li>
         </ol>
-        <a class="button" href="https://github.com/dyeabel/Rustyrar/releases/latest/download/rustyrar.exe">Download rustyrar.exe</a>
-        <p class="hint">10.9 MB standalone CLI · <a href="https://github.com/dyeabel/Rustyrar">View source on GitHub</a></p>
+        <a class="button" href="https://github.com/dyeabel/RS.Archive/releases/latest/download/rsarchive.exe">Download rsarchive.exe</a>
+        <p class="hint">10.9 MB standalone CLI · <a href="https://github.com/dyeabel/RS.Archive">View source on GitHub</a></p>
       </div>
       <div class="cli-code">
         <pre><code><span class="c-muted"># List without extracting</span>
-rustyrar.exe list bundle.zip
+rsarchive.exe list bundle.zip
 
 <span class="c-muted"># Create AES-256 archive</span>
-rustyrar.exe create backup.zip .\folder `
+rsarchive.exe create backup.zip .\folder `
   --level maximum --password "secret"
 
 <span class="c-muted"># Extract RAR or 7Z</span>
-rustyrar.exe extract mod.rar --here
-rustyrar.exe extract pack.7z --to-folder
+rsarchive.exe extract mod.rar --here
+rsarchive.exe extract pack.7z --to-folder
 
 <span class="c-muted"># Verify integrity</span>
-rustyrar.exe test backup.zip</code></pre>
+rsarchive.exe test backup.zip</code></pre>
       </div>
     </section>
 
@@ -233,14 +233,14 @@ rustyrar.exe test backup.zip</code></pre>
       <dl>
         <div>
           <dt>One-click in-app updates</dt>
-          <dd>RustyRAR checks GitHub Releases silently on startup. Click <strong>Update now</strong> in Settings to download, update in-place, and relaunch automatically.</dd>
+          <dd>RS.Archive checks GitHub Releases silently on startup. Click <strong>Update now</strong> in Settings to download, update in-place, and relaunch automatically.</dd>
         </div>
         <div>
           <dt>Per-user Start Menu installer</dt>
-          <dd>Installs to <code>%LOCALAPPDATA%\Programs\RustyRAR</code> with zero admin prompts, adds Start Menu shortcuts, and registers a clean Windows uninstaller.</dd>
+          <dd>Installs to <code>%LOCALAPPDATA%\Programs\RS.Archive</code> with zero admin prompts, adds Start Menu shortcuts, and registers a clean Windows uninstaller.</dd>
         </div>
         <div>
-          <dt>Open with RustyRAR</dt>
+          <dt>Open with RS.Archive</dt>
           <dd>Registers reversible HKCU right-click menu entries and appears in Windows' native <strong>Open with...</strong> dialog for all supported archive types.</dd>
         </div>
         <div>
@@ -253,7 +253,7 @@ rustyrar.exe test backup.zip</code></pre>
         </div>
         <div>
           <dt>Works completely offline</dt>
-          <dd>Your files never leave your computer. After installing, RustyRAR runs offline anytime, even if GitHub or any other PC is unreachable.</dd>
+          <dd>Your files never leave your computer. After installing, RS.Archive runs offline anytime, even if GitHub or any other PC is unreachable.</dd>
         </div>
       </dl>
     </section>
@@ -262,29 +262,29 @@ rustyrar.exe test backup.zip</code></pre>
     <section class="faq" id="faq">
       <h2>Questions</h2>
 
-      <h3>What is the difference between <code>rustyrar-desktop.exe</code> and <code>rustyrar.exe</code>?</h3>
+      <h3>What is the difference between <code>rsarchive-desktop.exe</code> and <code>rsarchive.exe</code>?</h3>
       <p>
-        Both share the same Rust engine. <code>rustyrar-desktop.exe</code> is the visual Windows app with the explorer, preview pane, drag-and-drop, and standalone extraction box. <code>rustyrar.exe</code> is the lightweight terminal CLI for PowerShell and scripting.
+        Both share the same Rust engine. <code>rsarchive-desktop.exe</code> is the visual Windows app with the explorer, preview pane, drag-and-drop, and standalone extraction box. <code>rsarchive.exe</code> is the lightweight terminal CLI for PowerShell and scripting.
       </p>
 
-      <h3>Can RustyRAR create <code>.rar</code> archives?</h3>
+      <h3>Can RS.Archive create <code>.rar</code> archives?</h3>
       <p>
-        No. RAR creation uses a proprietary license, so RustyRAR opens, previews, tests, and extracts <code>.rar</code> files only. Use <code>.7z</code> or <code>.zip</code> (both with optional AES-256 encryption) when creating new archives.
+        No. RAR creation uses a proprietary license, so RS.Archive opens, previews, tests, and extracts <code>.rar</code> files only. Use <code>.7z</code> or <code>.zip</code> (both with optional AES-256 encryption) when creating new archives.
       </p>
 
       <h3>How do updates work?</h3>
       <p>
-        Open <strong>Settings -&gt; Updates</strong> to check manually, or wait for the title bar pill when a new version ships. Clicking <strong>Update now</strong> downloads the official installer from <code>github.com/dyeabel/Rustyrar</code>, runs it silently in-place, and relaunches the app while preserving your theme and recent archives.
+        Open <strong>Settings -&gt; Updates</strong> to check manually, or wait for the title bar pill when a new version ships. Clicking <strong>Update now</strong> downloads the official installer from <code>github.com/dyeabel/RS.Archive</code>, runs it silently in-place, and relaunches the app while preserving your theme and recent archives.
       </p>
 
       <h3>If your PC is turned off, will the app still run for users?</h3>
       <p>
-        Yes. RustyRAR is hosted on GitHub Releases and runs locally as a native Windows program on whoever installs it. No server or developer machine needs to stay online.
+        Yes. RS.Archive is hosted on GitHub Releases and runs locally as a native Windows program on whoever installs it. No server or developer machine needs to stay online.
       </p>
 
       <h3>Privacy</h3>
       <p>
-        RustyRAR collects no analytics, telemetry, crash uploads, or account information. It connects online only to check <code>api.github.com/repos/dyeabel/Rustyrar/releases/latest</code> for updates and to download the installer when you click <strong>Update now</strong>.
+        RS.Archive collects no analytics, telemetry, crash uploads, or account information. It connects online only to check <code>api.github.com/repos/dyeabel/RS.Archive/releases/latest</code> for updates and to download the installer when you click <strong>Update now</strong>.
       </p>
     </section>
   </main>
@@ -293,7 +293,7 @@ rustyrar.exe test backup.zip</code></pre>
     <div class="foot-brand">
       <div class="brand">
         <img src="assets/logo.png" width="24" height="24" alt="">
-        <span>RustyRAR</span>
+        <span>RS.Archive</span>
       </div>
       <p>Fast, memory-safe archive manager for Windows.</p>
     </div>
@@ -301,22 +301,22 @@ rustyrar.exe test backup.zip</code></pre>
     <div class="foot-cols">
       <div>
         <h4>App</h4>
-        <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-setup.exe">Windows Installer</a>
-        <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-portable.zip">Portable ZIP</a>
-        <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/rustyrar.exe">CLI (rustyrar.exe)</a>
-        <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256 checksums</a>
+        <a href="https://github.com/dyeabel/RS.Archive/releases/latest/download/RS.Archive-v0.6.0-windows-x64-setup.exe">Windows Installer</a>
+        <a href="https://github.com/dyeabel/RS.Archive/releases/latest/download/RS.Archive-v0.6.0-windows-x64-portable.zip">Portable ZIP</a>
+        <a href="https://github.com/dyeabel/RS.Archive/releases/latest/download/rsarchive.exe">CLI (rsarchive.exe)</a>
+        <a href="https://github.com/dyeabel/RS.Archive/releases/latest/download/SHA256SUMS.txt">SHA-256 checksums</a>
       </div>
       <div>
         <h4>Project</h4>
         <a href="#formats">Supported formats</a>
         <a href="#cli">CLI usage</a>
         <a href="#faq">FAQ</a>
-        <a href="https://github.com/dyeabel/Rustyrar/releases">Releases</a>
+        <a href="https://github.com/dyeabel/RS.Archive/releases">Releases</a>
       </div>
       <div>
         <h4>Source</h4>
-        <a href="https://github.com/dyeabel/Rustyrar">GitHub repository</a>
-        <a href="https://github.com/dyeabel/Rustyrar/issues">Report an issue</a>
+        <a href="https://github.com/dyeabel/RS.Archive">GitHub repository</a>
+        <a href="https://github.com/dyeabel/RS.Archive/issues">Report an issue</a>
         <a href="https://github.com/Sujalx77">Author: Sujalx7</a>
       </div>
       <div>
@@ -327,7 +327,7 @@ rustyrar.exe test backup.zip</code></pre>
     </div>
 
     <div class="foot-bottom">
-      <span>MIT License · RustyRAR</span>
+      <span>MIT License · RS.Archive</span>
       <span>Built by <a href="https://github.com/Sujalx77">Sujalx7</a></span>
     </div>
   </footer>

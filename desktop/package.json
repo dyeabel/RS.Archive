@@ -1,12 +1,12 @@
 {
-  "name": "rustyrar-desktop",
+  "name": "rsarchive-desktop",
   "private": true,
-  "version": "0.5.0",
-  "author": "Sujalx7",
-  "homepage": "https://github.com/Sujalx77",
+  "version": "0.6.0",
+  "author": "dyeabel",
+  "homepage": "https://github.com/dyeabel/RS.Archive",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Sujalx77"
+    "url": "https://github.com/dyeabel/RS.Archive"
   },
   "type": "module",
   "scripts": {

@@ -10,7 +10,11 @@ export type ArchiveFormat =
   | "gz"
   | "zst"
   | "xz"
-  | "bz2";
+  | "bz2"
+  | "iso"
+  | "cab"
+  | "msi"
+  | "wim";
 
 export type CompressionLevel = "store" | "fast" | "normal" | "maximum";
 

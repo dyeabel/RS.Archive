@@ -1,14 +1,14 @@
 const INSTALL_TABS = {
   installer: {
-    cmd: 'iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\\RustyRAR-Setup.exe',
-    hint: 'Or download <a id="direct-installer" href="https://github.com/dyeabel/Rustyrar/releases/latest/download/RustyRAR-v0.5.0-windows-x64-setup.exe">RustyRAR-v0.5.0-windows-x64-setup.exe</a> directly (6.5 MB, no admin needed) · <a href="https://github.com/dyeabel/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
+    cmd: 'iwr "https://github.com/dyeabel/RS.Archive/releases/latest/download/RS.Archive-v0.6.0-windows-x64-setup.exe" -OutFile RS.Archive-Setup.exe; .\\RS.Archive-Setup.exe',
+    hint: 'Or download <a id="direct-installer" href="https://github.com/dyeabel/RS.Archive/releases/latest/download/RS.Archive-v0.6.0-windows-x64-setup.exe">RS.Archive-v0.6.0-windows-x64-setup.exe</a> directly (6.5 MB, no admin needed) · <a href="https://github.com/dyeabel/RS.Archive/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
   },
   cli: {
-    cmd: 'iwr "https://github.com/dyeabel/Rustyrar/releases/latest/download/rustyrar.exe" -OutFile rustyrar.exe; .\\rustyrar.exe --help',
+    cmd: 'iwr "https://github.com/dyeabel/RS.Archive/releases/latest/download/rsarchive.exe" -OutFile rsarchive.exe; .\\rsarchive.exe --help',
     hint: 'Standalone 10.9 MB terminal tool. No installer or WebView2 required. See <a href="#cli">CLI examples below</a>.',
   },
   source: {
-    cmd: "git clone https://github.com/dyeabel/Rustyrar.git && cd Rustyrar/desktop && npm install && npm run build && cd .. && cargo build --release -p rustyrar-desktop",
+    cmd: "git clone https://github.com/dyeabel/RS.Archive.git && cd RS.Archive/desktop && npm install && npm run build && cd .. && cargo build --release -p rsarchive-desktop",
     hint: "Requires Rust stable, Node.js, and Windows 10/11. Run <code>cargo test --workspace</code> to verify.",
   },
 };
@@ -49,7 +49,7 @@ copyBtn.addEventListener("click", async () => {
 });
 
 // Gently hydrate latest release version & GitHub stars (falls back silently when offline)
-fetch("https://api.github.com/repos/dyeabel/Rustyrar")
+fetch("https://api.github.com/repos/dyeabel/RS.Archive")
   .then((r) => (r.ok ? r.json() : null))
   .then((repo) => {
     if (!repo || typeof repo.stargazers_count !== "number") return;
@@ -61,7 +61,7 @@ fetch("https://api.github.com/repos/dyeabel/Rustyrar")
   })
   .catch(() => {});
 
-fetch("https://api.github.com/repos/dyeabel/Rustyrar/releases/latest")
+fetch("https://api.github.com/repos/dyeabel/RS.Archive/releases/latest")
   .then((r) => (r.ok ? r.json() : null))
   .then((rel) => {
     if (!rel || !rel.tag_name) return;

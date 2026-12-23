@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Keycap, SimpleTooltip } from "@/components/ui/primitives";
-import { RustyRarMark } from "@/components/FileIcons";
+import { AppMark } from "@/components/FileIcons";
 import { windowControls } from "@/lib/tauri";
 import type { ThemeMode } from "@/types/archive";
 
@@ -64,9 +64,9 @@ export function TitleBar({
       {/* Left: Brand + Explorer navigation */}
       <div className="flex items-center gap-1.5" data-tauri-drag-region>
         <div className="flex items-center gap-2 px-2" data-tauri-drag-region>
-          <RustyRarMark size={18} />
+          <AppMark size={18} />
           <span className="text-[13px] font-semibold tracking-tight text-foreground">
-            RustyRAR
+            RS.Archive
           </span>
         </div>
 

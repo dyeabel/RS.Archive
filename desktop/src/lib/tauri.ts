@@ -144,7 +144,7 @@ export async function pickArchiveToOpen(): Promise<string | null> {
     filters: [
       {
         name: "Archives",
-        extensions: ["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "zstd", "tzst", "xz", "txz", "bz2", "tbz2"],
+        extensions: ["zip", "rar", "7z", "tar", "gz", "tgz", "zst", "zstd", "tzst", "xz", "txz", "bz2", "tbz2", "iso", "cab", "msi", "wim"],
       },
     ],
   });
@@ -184,14 +184,14 @@ export async function onJobProgress(
   handler: (payload: JobProgressPayload) => void,
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen<JobProgressPayload>("rustyrar://progress", (e) => handler(e.payload));
+  return listen<JobProgressPayload>("rsarchive://progress", (e) => handler(e.payload));
 }
 
 export async function onJobFinished(
   handler: (payload: JobFinishedPayload) => void,
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen<JobFinishedPayload>("rustyrar://job-done", (e) => handler(e.payload));
+  return listen<JobFinishedPayload>("rsarchive://job-done", (e) => handler(e.payload));
 }
 
 export async function onWindowFileDrop(

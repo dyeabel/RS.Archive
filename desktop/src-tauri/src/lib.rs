@@ -1,14 +1,14 @@
 mod context_menu;
 /// Shared with the native GUI. This GUI only links to a new version, so it never uses the package.
 #[allow(dead_code)]
-#[path = "../../../crates/rustyrar-native/src/updater.rs"]
+#[path = "../../../crates/rsarchive-native/src/updater.rs"]
 mod updater;
 
 use context_menu::ContextMenuStatus;
 use updater::UpdateInfo;
-use rustyrar_core::{
+use rsarchive_core::{
     ArchiveListing, CancelToken, CreateOptions, ExtractOptions, ExtractTarget, OnExisting, OperationSummary,
-    PreviewContent, ProgressEvent, ProgressTracker, RustyRarError, TestSummary, create_archive,
+    PreviewContent, ProgressEvent, ProgressTracker, ArchiveError, TestSummary, create_archive,
     extract_archive, list_archive, preview_entry, test_archive,
 };
 use serde::Serialize;
@@ -92,15 +92,15 @@ pub struct CommandError {
     pub message: String,
 }
 
-impl From<RustyRarError> for CommandError {
-    fn from(err: RustyRarError) -> Self {
+impl From<ArchiveError> for CommandError {
+    fn from(err: ArchiveError) -> Self {
         let code = match &err {
-            RustyRarError::PasswordRequired => "password_required",
-            RustyRarError::InvalidPassword => "invalid_password",
-            RustyRarError::UnsafePath { .. } => "zip_slip_blocked",
-            RustyRarError::Cancelled => "cancelled",
-            RustyRarError::AlreadyExists(_) => "already_exists",
-            RustyRarError::SizeLimit(_) => "size_limit",
+            ArchiveError::PasswordRequired => "password_required",
+            ArchiveError::InvalidPassword => "invalid_password",
+            ArchiveError::UnsafePath { .. } => "zip_slip_blocked",
+            ArchiveError::Cancelled => "cancelled",
+            ArchiveError::AlreadyExists(_) => "already_exists",
+            ArchiveError::SizeLimit(_) => "size_limit",
             _ => "operation_failed",
         };
         Self {
@@ -173,7 +173,7 @@ fn start_extract_cmd(
     let app_ev = app.clone();
     let tracker = Arc::new(ProgressTracker::new("extract", 0, 0, move |progress| {
         let _ = app_ev.emit(
-            "rustyrar://progress",
+            "rsarchive://progress",
             JobProgressPayload { job_id, progress },
         );
     }));
@@ -209,7 +209,7 @@ fn start_create_cmd(
     let app_ev = app.clone();
     let tracker = Arc::new(ProgressTracker::new("create", 0, 0, move |progress| {
         let _ = app_ev.emit(
-            "rustyrar://progress",
+            "rsarchive://progress",
             JobProgressPayload { job_id, progress },
         );
     }));
@@ -244,7 +244,7 @@ fn start_test_cmd(
     let app_ev = app.clone();
     let tracker = Arc::new(ProgressTracker::new("test", 0, 0, move |progress| {
         let _ = app_ev.emit(
-            "rustyrar://progress",
+            "rsarchive://progress",
             JobProgressPayload { job_id, progress },
         );
     }));
@@ -275,7 +275,7 @@ fn start_test_cmd(
 fn finish_job(
     app: &AppHandle,
     job_id: u64,
-    result: Result<(Option<OperationSummary>, Option<TestSummary>), RustyRarError>,
+    result: Result<(Option<OperationSummary>, Option<TestSummary>), ArchiveError>,
 ) {
     let state: State<'_, AppState> = app.state();
     if let Ok(mut jobs) = state.active_jobs.lock() {
@@ -292,7 +292,7 @@ fn finish_job(
             error: None,
             error_code: None,
         },
-        Err(RustyRarError::Cancelled) => JobFinishedPayload {
+        Err(ArchiveError::Cancelled) => JobFinishedPayload {
             job_id,
             ok: false,
             cancelled: true,
@@ -315,7 +315,7 @@ fn finish_job(
         }
     };
 
-    let _ = app.emit("rustyrar://job-done", payload);
+    let _ = app.emit("rsarchive://job-done", payload);
 }
 
 #[tauri::command]
@@ -358,7 +358,7 @@ async fn prepare_drag_out_cmd(
 
     tokio::task::spawn_blocking(move || {
         let staging = tempfile::Builder::new()
-            .prefix("rustyrar-drag-")
+            .prefix("rsarchive-drag-")
             .tempdir()
             .map_err(|e| CommandError {
                 code: "io_error".to_owned(),
@@ -372,6 +372,7 @@ async fn prepare_drag_out_cmd(
             selected_entries: entries.clone(),
             existing: OnExisting::Replace,
             max_output_bytes: None,
+            names: Default::default(),
         };
         let tracker = ProgressTracker::noop("drag-extract");
         let cancel = CancelToken::new();
@@ -440,7 +441,7 @@ async fn list_disk_directory_cmd(path: String) -> Result<Vec<DiskItem>, CommandE
     tokio::task::spawn_blocking(move || {
         let dir = PathBuf::from(&path);
         let mut items = Vec::new();
-        let read_dir = fs::read_dir(&dir).map_err(RustyRarError::from)?;
+        let read_dir = fs::read_dir(&dir).map_err(ArchiveError::from)?;
         for entry in read_dir.flatten() {
             let meta = match entry.metadata() {
                 Ok(m) => m,
@@ -449,7 +450,7 @@ async fn list_disk_directory_cmd(path: String) -> Result<Vec<DiskItem>, CommandE
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_dir = meta.is_dir();
-            let is_archive = !is_dir && rustyrar_core::detect_by_extension(&p).is_ok();
+            let is_archive = !is_dir && rsarchive_core::detect_by_extension(&p).is_ok();
             // Show only folders and supported archive formats in the disk browser.
             if !is_dir && !is_archive {
                 continue;
@@ -458,7 +459,7 @@ async fn list_disk_directory_cmd(path: String) -> Result<Vec<DiskItem>, CommandE
                 t.duration_since(std::time::UNIX_EPOCH)
                     .ok()
                     .and_then(|d| {
-                        rustyrar_core::formats::format_unix_timestamp(d.as_secs())
+                        rsarchive_core::formats::format_unix_timestamp(d.as_secs())
                     })
             });
             items.push(DiskItem {
@@ -537,7 +538,7 @@ fn open_folder_cmd(path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn is_archive_file_cmd(path: String) -> bool {
-    rustyrar_core::detect_format(Path::new(&path)).is_ok()
+    rsarchive_core::detect_format(Path::new(&path)).is_ok()
 }
 
 #[cfg(windows)]
@@ -554,7 +555,7 @@ fn configure_webview2_fallback() {
         if has_webview2_exe(&user_wv) {
             return;
         }
-        let portable_wv = local_app.join("Programs").join("rustyrar-webview2");
+        let portable_wv = local_app.join("Programs").join("rsarchive-webview2");
         if portable_wv.join("msedgewebview2.exe").exists() {
             // SAFETY: executed once at process startup before Tauri spawns worker threads.
             unsafe {
@@ -596,7 +597,7 @@ fn show_startup_error(msg: &str) {
     }
 
     let wide_text: Vec<u16> = OsStr::new(msg).encode_wide().chain(Some(0)).collect();
-    let wide_cap: Vec<u16> = OsStr::new("RustyRAR Startup Error")
+    let wide_cap: Vec<u16> = OsStr::new("RS.Archive Startup Error")
         .encode_wide()
         .chain(Some(0))
         .collect();
@@ -614,14 +615,14 @@ fn show_startup_error(msg: &str) {
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture();
-        let report = format!("RustyRAR panic: {info}\n\nBacktrace:\n{bt}\n");
+        let report = format!("RS.Archive panic: {info}\n\nBacktrace:\n{bt}\n");
         if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            let log_dir = local_app.join("RustyRAR");
+            let log_dir = local_app.join("RS.Archive");
             let _ = fs::create_dir_all(&log_dir);
             let _ = fs::write(log_dir.join("crash.log"), &report);
         }
         let short = format!(
-            "RustyRAR encountered an unexpected error:\n\n{info}\n\nDetails were saved to %LOCALAPPDATA%\\RustyRAR\\crash.log"
+            "RS.Archive encountered an unexpected error:\n\n{info}\n\nDetails were saved to %LOCALAPPDATA%\\RS.Archive\\crash.log"
         );
         show_startup_error(&short);
     }));
@@ -686,7 +687,7 @@ pub fn run_with_action(
         .run(tauri::generate_context!())
     {
         let msg = format!(
-            "RustyRAR could not start the desktop interface:\n\n{err}\n\nEnsure Microsoft Edge WebView2 Runtime is installed."
+            "RS.Archive could not start the desktop interface:\n\n{err}\n\nEnsure Microsoft Edge WebView2 Runtime is installed."
         );
         #[cfg(windows)]
         show_startup_error(&msg);

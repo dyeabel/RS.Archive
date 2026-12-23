@@ -68,6 +68,10 @@ const FORMAT_EXT: Record<ArchiveFormat, string> = {
   bz2: "bz2",
   gz: "gz",
   rar: "rar",
+  iso: "iso",
+  cab: "cab",
+  msi: "msi",
+  wim: "wim",
 };
 
 export function CreateArchiveDialog({
@@ -623,7 +627,7 @@ export function SettingsDialog({
             <div className="flex flex-col pr-4">
               <FieldLabel>Windows Explorer context menu</FieldLabel>
               <FieldDescription>
-                Adds "Compress with RustyRAR" and "Extract Here" to right-click menus under current user (HKCU, reversible, no admin required).
+                Adds "Compress with RS.Archive" and "Extract Here" to right-click menus under current user (HKCU, reversible, no admin required).
               </FieldDescription>
             </div>
             <Switch
@@ -692,18 +696,18 @@ export function SettingsDialog({
 
           <div className="flex items-center justify-between gap-4 text-[12px]">
             <div className="flex flex-col gap-0.5">
-              <span className="font-medium text-foreground">About RustyRAR</span>
+              <span className="font-medium text-foreground">About RS.Archive</span>
               <span className="text-[var(--rr-text-subtle)]">
-                Version {appVersion}, by Sujalx7
+                Version {appVersion}, made by dyeabel, based on RustyRAR by Sujalx7
               </span>
             </div>
             <a
-              href="https://github.com/Sujalx77"
+              href="https://github.com/dyeabel/RS.Archive"
               target="_blank"
               rel="noreferrer"
               className="font-medium text-[var(--rr-signal)] hover:underline"
             >
-              github.com/Sujalx77
+              github.com/dyeabel/RS.Archive
             </a>
           </div>
         </FieldGroup>
