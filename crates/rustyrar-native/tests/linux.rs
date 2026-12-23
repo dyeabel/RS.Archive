@@ -4,22 +4,20 @@ use std::fs;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-// Quick mode leaves the progress window open until the user clicks Close.
+// The small window closes by itself when everything went well.
 fn run_until(command: &mut Command, complete: impl Fn() -> bool) {
     let mut child = command.spawn().expect("launch RustyRAR");
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(15) {
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("{command:?} exited early: {status}");
-        }
-        if complete() {
-            break;
+            assert!(status.success() && complete(), "{command:?} ended with {status}");
+            return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(complete(), "{command:?} timed out");
+    panic!("{command:?} did not close");
 }
 
 #[test]

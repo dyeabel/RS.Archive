@@ -4,6 +4,7 @@ use rustyrar_core::{
     CancelToken, ExtractOptions, ExtractTarget, ProgressTracker, RustyRarError, extract_archive,
     sanitize_extract_path,
 };
+use crate::TEMP_PREFIX;
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
@@ -13,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED,
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_ABORT,
     E_NOTIMPL, LPARAM, OLE_E_ADVISENOTSUPPORTED, POINT, S_OK, WPARAM,
 };
@@ -27,10 +29,13 @@ use windows::Win32::System::Ole::{
     IDropSource_Impl,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::{
-    CLSID_ProgressDialog, DROPFILES, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
+    AssocIsDangerous, CLSID_ProgressDialog, DROPFILES, OAIF_EXEC, OPENASINFO, SEE_MASK_NOASYNC,
+    SHELLEXECUTEINFOW, SHOpenWithDialog, ShellExecuteExW, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
     IFileOperationProgressSink, IFileOperationProgressSink_Impl, IProgressDialog, IShellItem,
     PROGDLG_AUTOTIME, SHCreateItemFromParsingName, SHCreateStdEnumFmtEtc,
     ShellExecuteW, TSF_DELETE_RECYCLE_IF_POSSIBLE,
@@ -41,7 +46,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR, Ref, Result as WinResult, implement, w};
 
-const TEMP_PREFIX: &str = "RustyRAR-drag-";
 
 /// Windows asks the user to confirm default apps in its own settings.
 pub fn open_default_apps() {
@@ -50,7 +54,74 @@ pub fn open_default_apps() {
     unsafe { ShellExecuteW(None, w!("open"), page, None, None, SW_SHOWNORMAL) };
 }
 
-/// Remove dragged files that a crashed run left behind.
+/// Run a shell call that may show windows and needs COM.
+fn with_com<T>(call: impl FnOnce() -> WinResult<T>) -> Result<(), String> {
+    // SAFETY: balanced by CoUninitialize below when it succeeds.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let result = call();
+    if com.is_ok() {
+        // SAFETY: see above.
+        unsafe { CoUninitialize() };
+    }
+    match result {
+        // The user closed the question that Windows asked.
+        Err(e) if e.code() != ERROR_CANCELLED.to_hresult() => Err(e.message()),
+        _ => Ok(()),
+    }
+}
+
+/// Open a file like a double click does, with the warnings that Windows has for downloads.
+pub fn open_file(file: &Path) -> Result<(), String> {
+    let name = HSTRING::from(file);
+    let folder = file.parent().map(HSTRING::from).unwrap_or_default();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: PCWSTR(name.as_ptr()),
+        lpDirectory: PCWSTR(folder.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the strings outlive the call.
+    with_com(|| unsafe { ShellExecuteExW(&mut info) })
+}
+
+/// Let the user pick a program for the file.
+pub fn open_with(file: &Path) -> Result<(), String> {
+    let name = HSTRING::from(file);
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(name.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_EXEC,
+    };
+    // SAFETY: the string outlives the call.
+    with_com(|| unsafe { SHOpenWithDialog(None, &info) })
+}
+
+/// Programs, scripts, and other files that can do anything once they are opened.
+pub fn is_dangerous(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        // SAFETY: the string outlives the call.
+        Some((_, ext)) => unsafe { AssocIsDangerous(&HSTRING::from(format!(".{ext}"))) }.as_bool(),
+        None => false,
+    }
+}
+
+fn is_running(process: u32) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: the handle is closed again.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else {
+            return false;
+        };
+        let mut code = 0;
+        let known = GetExitCodeProcess(handle, &mut code).is_ok();
+        let _ = CloseHandle(handle);
+        known && code == STILL_ACTIVE
+    }
+}
+
+/// Remove unpacked files that a crashed run left behind.
 pub fn clean_up_temp() {
     let day = Duration::from_secs(24 * 60 * 60);
     let old = |e: &std::fs::DirEntry| {
@@ -59,7 +130,12 @@ pub fn clean_up_temp() {
         age.is_some_and(|age| age > day)
     };
     for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with(TEMP_PREFIX) && old(&e) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(TEMP_PREFIX) else {
+            continue;
+        };
+        let owner = rest.split('-').next().and_then(|id| id.parse().ok());
+        if old(&e) && !owner.is_some_and(is_running) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -83,7 +159,8 @@ pub fn drag_out(
     password: Option<String>,
     selected: &[String],
 ) -> Result<Option<TempDir>, RustyRarError> {
-    let temp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempdir()?;
+    let prefix = format!("{TEMP_PREFIX}{}-", std::process::id());
+    let temp = tempfile::Builder::new().prefix(&prefix).tempdir()?;
     let (data, source) = drag_objects(archive, password, selected, temp.path())?;
     let mut effect = DROPEFFECT_NONE;
     let source_com: IDropSource = source.clone().into_interface();
@@ -585,6 +662,24 @@ mod tests {
     fn nested_selections_are_dragged_once() {
         let all = ["a", "a/b", "a/b/c", "ab", "x/y"].map(str::to_owned);
         assert_eq!(outermost(&all), ["a", "ab", "x/y"]);
+    }
+
+    /// Shows a console window for a moment, so it runs only on request (and in CI).
+    #[test]
+    #[ignore]
+    fn files_open_like_with_a_double_click() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("a b.cmd");
+        fs::write(&file, "@echo done> \"%~dp0made.txt\"\r\n").unwrap();
+        assert!(is_dangerous("a b.cmd") && !is_dangerous("a.txt"));
+        open_file(&file).unwrap();
+        let started = Instant::now();
+        while !tmp.path().join("made.txt").exists() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(50));
+        }
+        // The console closes before its folder goes away.
+        thread::sleep(Duration::from_millis(500));
     }
 
     /// Leaves a small file in the real Recycle Bin, so it runs only on request (and in CI).

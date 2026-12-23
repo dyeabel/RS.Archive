@@ -31,6 +31,12 @@ pub enum ArchiveEdit {
     Delete(Vec<String>),
     /// Rename or move one file or folder.
     Rename { from: String, to: String },
+    /// Give an existing file the content of `input`. It keeps its name and Unix permissions.
+    Replace {
+        path: String,
+        input: PathBuf,
+        level: CompressionLevel,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -59,9 +65,20 @@ pub(crate) struct EditPlan {
     renamed: HashMap<String, String>,
     pub added: Vec<InputItem>,
     pub level: CompressionLevel,
+    /// The added file takes over the attributes of the one that it replaces.
+    keep_attributes: bool,
 }
 
 impl EditPlan {
+    /// Note the attributes of an entry that is left out, in the form its format uses.
+    pub fn take_over(&self, added: &mut [InputItem], path: &str, attributes: Option<u32>) {
+        if self.keep_attributes && self.dropped.contains(path) {
+            for item in added {
+                item.attributes = attributes;
+            }
+        }
+    }
+
     pub fn map(&self, path: &str) -> Mapped {
         if self.dropped.contains(path) {
             Mapped::Dropped
@@ -162,6 +179,25 @@ fn plan(
                 .filter(|e| replaced.contains(&fold(&e.path)))
                 .map(|e| e.path.clone())
                 .collect();
+        }
+        ArchiveEdit::Replace { path, input, level } => {
+            if !entries.iter().any(|e| e.path == *path && !e.is_dir) {
+                return Err(RustyRarError::EntryNotFound(path.clone()));
+            }
+            let found = collect_input_items(std::slice::from_ref(input), &opts.archive_path)?;
+            let [item] = found.items.as_slice() else {
+                return Err(RustyRarError::InvalidInput("nothing to add".to_owned()));
+            };
+            if item.is_dir {
+                return Err(kind_conflict(path));
+            }
+            plan.level = *level;
+            plan.keep_attributes = true;
+            plan.dropped.insert(path.clone());
+            plan.added.push(InputItem {
+                archive_path: path.clone(),
+                ..item.clone()
+            });
         }
         ArchiveEdit::Delete(selected) => {
             // An empty selection means "everything" when extracting; here it is a mistake.
@@ -291,7 +327,7 @@ pub fn edit_archive(
             output_path: path.clone(),
             format,
             files_processed: match &opts.edit {
-                ArchiveEdit::Add { .. } => files,
+                ArchiveEdit::Add { .. } | ArchiveEdit::Replace { .. } => files,
                 ArchiveEdit::Delete(_) => plan.dropped.len(),
                 ArchiveEdit::Rename { .. } => plan.renamed.len(),
             } as u64,

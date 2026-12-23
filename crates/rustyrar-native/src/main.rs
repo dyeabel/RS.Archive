@@ -5,12 +5,16 @@ mod batch;
 mod context_menu;
 mod dialogs;
 mod entries;
+mod hash;
+mod opened;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
 mod update_install;
 #[cfg(windows)]
 mod updater;
+#[cfg(windows)]
+mod verbs;
 
 use eframe::egui::{
     self, Align, Color32, Frame, Layout, Margin, RichText,
@@ -22,10 +26,15 @@ use rustyrar_core::{
     CompressionLevel, CreateOptions, EditOptions, ExtractOptions, ExtractTarget, InputState,
     OperationSummary, ProgressTracker, RustyRarError, Sources, TestSummary, unique_path,
 };
+use entries::EntryAction;
+use opened::OpenWith;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// Folders with unpacked files that other programs use; the process number follows.
+const TEMP_PREFIX: &str = "RustyRAR-drag-";
 const APP_TITLE: &str = "RustyRAR";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_URL: &str = "https://github.com/dyeabel/Rustyrar";
@@ -103,51 +112,96 @@ enum ThemeMode {
     Light,
 }
 
-#[derive(Clone)]
 enum LaunchMode {
+    /// Open archives, or offer to pack other files.
     Normal(Vec<PathBuf>),
-    QuickExtract {
-        archive: PathBuf,
-        target: ExtractTarget,
-    },
-    QuickCreate {
-        output: PathBuf,
-        inputs: Vec<PathBuf>,
-    },
+    /// The window for a new archive, with these files.
+    Create(Vec<PathBuf>),
+    /// The window for extracting these archives.
+    Extract(Vec<PathBuf>),
+    /// A small window that shows only the progress.
+    Quick(Vec<Job>),
 }
 
-fn parse_launch_mode() -> LaunchMode {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.is_empty() {
-        return LaunchMode::Normal(Vec::new());
+/// The name for an archive of these files, without an extension, and the folder it goes to.
+fn archive_place(inputs: &[PathBuf]) -> (Option<PathBuf>, String) {
+    let folder = inputs.first().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty());
+    let name = match inputs {
+        [one] if one.is_dir() => one.file_name(),
+        [one] => one.file_stem(),
+        // Several files are named after the folder they are in.
+        _ => folder.and_then(Path::file_name),
+    };
+    let name = name.map_or("Archive".into(), |n| n.to_string_lossy().into_owned());
+    (folder.map(Path::to_path_buf), name)
+}
+
+/// A command of the Explorer menu or of the command line.
+fn command(name: &str, paths: Vec<PathBuf>) -> Option<LaunchMode> {
+    let extract = |target: ExtractTarget| {
+        let job = |archive| Job::Extract {
+            archive,
+            target: target.clone(),
+            selected: Vec::new(),
+            overwrite: false,
+            unlimited: false,
+        };
+        // Parts of one split archive are a single archive.
+        let mut archives: Vec<PathBuf> = paths.iter().map(|p| rustyrar_core::first_volume(p)).collect();
+        let mut seen = std::collections::HashSet::new();
+        archives.retain(|a| seen.insert(a.clone()));
+        LaunchMode::Quick(archives.into_iter().map(job).collect())
+    };
+    let pack = |format: ArchiveFormat| {
+        let (folder, name) = archive_place(&paths);
+        let file = format!("{name}.{}", format.extension());
+        // Nobody can be asked, so an existing archive keeps its name.
+        let output = unique_path(&folder.map_or(PathBuf::from(&file), |f| f.join(&file)));
+        LaunchMode::Quick(vec![Job::quick_create(paths.clone(), output, format)])
+    };
+    if paths.is_empty() {
+        return None;
     }
-    if args[0].eq_ignore_ascii_case(std::ffi::OsStr::new("extract")) {
-        let mut to_folder = false;
-        let mut archive = None;
-        for a in &args[1..] {
-            if a == "--to-folder" {
-                to_folder = true;
-            } else if a == "--here" {
-                to_folder = false;
-            } else if !a.as_encoded_bytes().starts_with(b"--") {
-                archive = Some(PathBuf::from(a));
-            }
+    Some(match name {
+        "open" => LaunchMode::Normal(paths),
+        "extract-files" => LaunchMode::Extract(paths),
+        "extract-here" => extract(ExtractTarget::Here),
+        "extract-to-folder" => extract(ExtractTarget::ToFolder),
+        "test" => LaunchMode::Quick(paths.into_iter().map(Job::Test).collect()),
+        "add" => LaunchMode::Create(paths),
+        "add-7z" => pack(ArchiveFormat::SevenZ),
+        "add-zip" => pack(ArchiveFormat::Zip),
+        "checksums" => LaunchMode::Quick(vec![Job::Hash(paths)]),
+        _ => return None,
+    })
+}
+
+fn parse_launch_mode(args: Vec<std::ffi::OsString>) -> LaunchMode {
+    let paths = |args: &[std::ffi::OsString]| args.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let first = args.first().and_then(|a| a.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if first == "extract" {
+        let to_folder = args.iter().any(|a| a == "--to-folder");
+        let archives: Vec<_> = args[1..]
+            .iter()
+            .filter(|a| !a.as_encoded_bytes().starts_with(b"--"))
+            .cloned()
+            .collect();
+        let name = if to_folder { "extract-to-folder" } else { "extract-here" };
+        if let Some(mode) = command(name, paths(&archives)) {
+            return mode;
         }
-        if let Some(p) = archive {
-            let target = if to_folder {
-                ExtractTarget::ToFolder
-            } else {
-                ExtractTarget::Here
-            };
-            return LaunchMode::QuickExtract { archive: p, target };
+    }
+    if first == "create" && args.len() >= 3 {
+        let output = unique_path(&PathBuf::from(&args[1]));
+        return LaunchMode::Quick(vec![Job::quick_create(paths(&args[2..]), output, ArchiveFormat::Zip)]);
+    }
+    // A file with such a name is opened instead.
+    if matches!(&*first, "add" | "add-7z" | "add-zip" | "test" | "checksums") && args.len() >= 2 {
+        if let Some(mode) = command(&first, paths(&args[1..])) {
+            return mode;
         }
     }
-    if args[0].eq_ignore_ascii_case(std::ffi::OsStr::new("create")) && args.len() >= 3 {
-        let output = PathBuf::from(&args[1]);
-        let inputs = args[2..].iter().map(PathBuf::from).collect();
-        return LaunchMode::QuickCreate { output, inputs };
-    }
-    LaunchMode::Normal(args.iter().map(PathBuf::from).filter(|p| p.exists()).collect())
+    LaunchMode::Normal(paths(&args).into_iter().filter(|p| p.exists()).collect())
 }
 
 /// One background operation. Kept after it ends, so that it can be repeated with a password
@@ -186,6 +240,13 @@ enum Job {
         remove_originals: bool,
     },
     Test(PathBuf),
+    /// Unpack one file and open it in a program.
+    OpenEntry {
+        archive: PathBuf,
+        entry: String,
+        with: OpenWith,
+    },
+    Hash(Vec<PathBuf>),
 }
 
 enum JobOutput {
@@ -196,6 +257,8 @@ enum JobOutput {
     Tested(TestSummary),
     Edited(OperationSummary, ArchiveListing),
     BatchDone,
+    Unpacked(opened::Unpacked),
+    Hashed(Vec<hash::HashRow>),
 }
 
 /// What a running job needs besides its own settings.
@@ -231,14 +294,29 @@ impl JobEnv {
 }
 
 impl Job {
+    fn quick_create(inputs: Vec<PathBuf>, output: PathBuf, format: ArchiveFormat) -> Self {
+        Job::Create {
+            inputs,
+            output,
+            format,
+            level: CompressionLevel::Normal,
+            password: None,
+            overwrite: false,
+            part_size: None,
+            verify: RustyRarApp::load_setting("verify_new_archives").and_then(|v| v.as_bool()) != Some(false),
+            remove_originals: false,
+        }
+    }
+
     /// The existing archive this job reads.
     fn archive(&self) -> Option<&Path> {
         match self {
             Job::Open(p)
             | Job::Test(p)
             | Job::Extract { archive: p, .. }
-            | Job::Edit { archive: p, .. } => Some(p),
-            Job::Create { .. } | Job::Batch { .. } => None,
+            | Job::Edit { archive: p, .. }
+            | Job::OpenEntry { archive: p, .. } => Some(p),
+            Job::Create { .. } | Job::Batch { .. } | Job::Hash(_) => None,
         }
     }
 
@@ -250,6 +328,8 @@ impl Job {
             Job::Create { output, .. } => format!("Creating {}...", name(output)),
             Job::Test(p) => format!("Testing {}...", name(p)),
             Job::Edit { archive, .. } => format!("Changing {}...", name(archive)),
+            Job::OpenEntry { entry, .. } => format!("Opening {entry}..."),
+            Job::Hash(_) => "Calculating checksums...".to_owned(),
             Job::Batch { tasks, .. } => format!("Extracting {} archives...", tasks.len()),
         }
     }
@@ -264,6 +344,10 @@ impl Job {
             }
             Job::Test(path) => test_archive(&path, archive_password.as_deref(), tracker, cancel)
                 .map(JobOutput::Tested),
+            Job::OpenEntry { archive, entry, .. } => {
+                opened::unpack(&archive, &entry, env).map(JobOutput::Unpacked)
+            }
+            Job::Hash(paths) => hash::run(&paths, env).map(JobOutput::Hashed),
             Job::Extract {
                 archive,
                 target,
@@ -480,6 +564,7 @@ enum Prompt {
 enum Event {
     Job(Result<JobOutput, RustyRarError>),
     BatchItem(batch::TaskResult),
+    LaunchFailed(String),
     #[cfg(windows)]
     Update(UpdateState),
 }
@@ -511,7 +596,11 @@ struct SharedState {
 
 struct RustyRarApp {
     theme: ThemeMode,
-    mode: LaunchMode,
+    /// Only the progress of the jobs is shown.
+    quick: bool,
+    /// Jobs that follow the running one, and the results of those before it.
+    queue: VecDeque<Job>,
+    results: Vec<(String, Result<String, String>)>,
     logo_tex: Option<egui::TextureHandle>,
 
     // Open archive state
@@ -523,6 +612,17 @@ struct RustyRarApp {
     view: entries::EntryView,
     edit_dialog: Option<entries::EditDialog>,
     batch: Option<batch::Batch>,
+    show_info: bool,
+    hashes: Option<Vec<hash::HashRow>>,
+
+    // Files that are open in other programs
+    opened: Vec<opened::OpenedFile>,
+    looked: Option<std::time::Instant>,
+    /// The file that the running job puts back, and its version.
+    saving: Option<(usize, Option<(std::time::SystemTime, u64)>)>,
+    ask_close: bool,
+    closing: bool,
+    text_editor: String,
     /// Files dragged out of archives; their targets may read them until the program ends.
     #[cfg(windows)]
     dragged: Vec<tempfile::TempDir>,
@@ -583,7 +683,9 @@ impl RustyRarApp {
             .unwrap_or_default();
         let mut app = Self {
             theme: ThemeMode::Dark,
-            mode: mode.clone(),
+            quick: matches!(mode, LaunchMode::Quick(_)),
+            queue: VecDeque::new(),
+            results: Vec::new(),
             logo_tex,
             listing: None,
             archive_password: None,
@@ -592,6 +694,16 @@ impl RustyRarApp {
             view: Default::default(),
             edit_dialog: None,
             batch: None,
+            show_info: false,
+            hashes: None,
+            opened: Vec::new(),
+            looked: None,
+            saving: None,
+            ask_close: false,
+            closing: false,
+            text_editor: Self::load_setting("text_editor")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
             #[cfg(windows)]
             dragged: Vec::new(),
             last_error: None,
@@ -631,26 +743,21 @@ impl RustyRarApp {
                 [one] if one.is_file() => app.open_archive(one.clone()),
                 _ => app.receive(paths),
             },
-            LaunchMode::QuickExtract { archive, target } => {
-                app.start_extract(archive, target);
+            LaunchMode::Create(inputs) => {
+                app.create_inputs = inputs;
+                app.show_create = true;
             }
-            LaunchMode::QuickCreate { output, inputs } => {
-                app.start(Job::Create {
-                    inputs,
-                    // Explorer cannot ask, so an existing archive keeps its name.
-                    output: unique_path(&output),
-                    format: ArchiveFormat::Zip,
-                    level: CompressionLevel::Normal,
-                    password: None,
-                    overwrite: false,
-                    part_size: None,
-                    verify: app.create_verify,
-                    remove_originals: false,
-                });
+            LaunchMode::Extract(archives) => {
+                app.batch.get_or_insert_with(Default::default).add(archives);
+            }
+            LaunchMode::Quick(jobs) => {
+                app.queue = jobs.into();
+                app.next_job();
             }
         }
+        *app.view.flat() = Self::load_setting("flat_view").and_then(|v| v.as_bool()) == Some(true);
         #[cfg(windows)]
-        if matches!(app.mode, LaunchMode::Normal(_)) {
+        if !app.quick {
             thread::spawn(|| {
                 update_install::clean_up();
                 shell::clean_up_temp();
@@ -721,6 +828,10 @@ impl RustyRarApp {
             || self.batch.is_some()
             || self.prompt.is_some()
             || self.edit_dialog.is_some()
+            || self.show_info
+            || self.ask_close
+            || self.hashes.is_some()
+            || self.opened.iter().any(opened::OpenedFile::asks)
             || !self.warnings.is_empty()
     }
 
@@ -734,12 +845,37 @@ impl RustyRarApp {
         });
     }
 
+    /// Start the next job of the small window. It closes when everything went well, unless it
+    /// has something to show.
+    fn next_job(&mut self) {
+        if let Some(job) = self.queue.pop_front() {
+            return self.start(job);
+        }
+        let silent = matches!(self.last_job, Some(Job::Create { .. } | Job::Extract { .. }));
+        if silent && self.warnings.is_empty() && self.results.iter().all(|(_, r)| r.is_ok()) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Note how a job of the small window ended.
+    fn job_ended(&mut self, result: Result<String, String>) {
+        let name = match &self.last_job {
+            Some(Job::Create { output, .. }) => Some(output.as_path()),
+            Some(job) => job.archive(),
+            None => None,
+        };
+        let name = name.and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
+        self.results.push((name, result));
+        self.next_job();
+    }
+
     fn start(&mut self, job: Job) {
         if self.shared.lock().unwrap().busy {
             return;
         }
         if let Some(path) = job.archive() {
-            if self.password_path.as_deref() != Some(path) {
+            // Archives that are extracted together often share a password.
+            if self.password_path.as_deref() != Some(path) && !self.quick {
                 self.archive_password = None;
                 self.password_path = Some(path.to_path_buf());
             }
@@ -749,7 +885,9 @@ impl RustyRarApp {
         self.prompt = None;
         self.last_error = None;
         self.toast = None;
-        self.warnings.clear();
+        if !self.quick {
+            self.warnings.clear();
+        }
         self.cancel = CancelToken::new();
 
         let env = JobEnv {
@@ -923,13 +1061,21 @@ impl RustyRarApp {
         let UpdateState::Ready(staged) = &self.update else {
             return;
         };
+        if self.opened.iter().any(opened::OpenedFile::unsaved) {
+            self.last_error = Some("Save the changed files to the archive first.".to_owned());
+            return;
+        }
         let open: Vec<_> = self
             .listing
             .iter()
             .map(|l| l.archive_path.clone().into_os_string())
             .collect();
         match staged.restart(&open) {
-            Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(()) => {
+                // The new version waits for this one to end.
+                self.closing = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Err(e) => self.last_error = Some(e),
         }
     }
@@ -938,13 +1084,19 @@ impl RustyRarApp {
         let events = std::mem::take(&mut self.shared.lock().unwrap().events);
         for event in events {
             match event {
-                Event::Job(Ok(output)) => self.job_finished(output),
+                Event::Job(Ok(output)) => {
+                    self.job_finished(output);
+                    if self.quick {
+                        self.job_ended(Ok(self.toast.clone().unwrap_or_default()));
+                    }
+                }
                 Event::Job(Err(e)) => self.job_failed(e),
                 Event::BatchItem(done) => {
                     if let Some(batch) = &mut self.batch {
                         batch.finished(done);
                     }
                 }
+                Event::LaunchFailed(text) => self.last_error = Some(text),
                 #[cfg(windows)]
                 Event::Update(state) => self.update = state,
             }
@@ -968,7 +1120,7 @@ impl RustyRarApp {
                     fmt_bytes(sum.bytes_processed),
                     sum.elapsed_ms as f64 / 1000.0
                 ));
-                self.warnings = sum.warnings;
+                self.warnings.extend(sum.warnings);
             }
             JobOutput::Created(sum, note) => {
                 if let Some(Job::Create { password, .. }) = &self.last_job {
@@ -982,7 +1134,7 @@ impl RustyRarApp {
                     fmt_bytes(sum.bytes_processed),
                     sum.elapsed_ms as f64 / 1000.0
                 );
-                if matches!(self.mode, LaunchMode::Normal(_)) {
+                if !self.quick {
                     self.show_create = false;
                     self.create_password.clear();
                     self.create_inputs.clear();
@@ -990,12 +1142,13 @@ impl RustyRarApp {
                     self.open_archive(sum.output_path);
                 }
                 self.toast = Some(toast);
-                self.warnings = sum.warnings;
+                self.warnings.extend(sum.warnings);
             }
             JobOutput::Edited(sum, listing) => {
                 let done = match &self.last_job {
                     Some(Job::Edit { edit: ArchiveEdit::Add { .. }, .. }) => "Added",
                     Some(Job::Edit { edit: ArchiveEdit::Delete(_), .. }) => "Deleted",
+                    Some(Job::Edit { edit: ArchiveEdit::Replace { .. }, .. }) => "Saved",
                     _ => "Renamed",
                 };
                 let count = match sum.files_processed {
@@ -1003,8 +1156,27 @@ impl RustyRarApp {
                     n => format!("{n} entries"),
                 };
                 self.toast = Some(format!("{done} {count}"));
-                self.warnings = sum.warnings;
-                self.listing = Some(Arc::new(listing));
+                self.warnings.extend(sum.warnings);
+                self.saved_back(Ok(()));
+                // A file may go back to an archive that is no longer shown.
+                if self.listing.as_ref().is_some_and(|l| l.archive_path == listing.archive_path) {
+                    self.listing = Some(Arc::new(listing));
+                }
+            }
+            JobOutput::Hashed(rows) => {
+                self.toast = Some("Checksums are ready".to_owned());
+                self.hashes = Some(rows);
+            }
+            JobOutput::Unpacked(unpacked) => {
+                let Some(Job::OpenEntry { archive, entry, with }) = self.last_job.clone() else {
+                    return;
+                };
+                let (editor, shared) = (self.text_editor.clone(), self.shared.clone());
+                opened::launch(unpacked.file.clone(), with, editor, shared, self.ctx.clone());
+                let password = self.archive_password.clone();
+                let editable = self.view.editable;
+                self.opened.push(opened::OpenedFile::new(archive, password, editable, entry, unpacked));
+                self.toast = Some("Changes that you save in the program can go back to the archive".to_owned());
             }
             JobOutput::BatchDone => match self.batch.as_ref().map(|b| b.summary()) {
                 Some(Ok(text)) => self.toast = Some(text),
@@ -1036,8 +1208,17 @@ impl RustyRarApp {
             RustyRarError::AlreadyExists(path) if can_overwrite => {
                 self.prompt = Some(Prompt::Overwrite(path));
             }
-            RustyRarError::SizeLimit(limit) => self.prompt = Some(Prompt::SizeLimit(limit)),
-            e => self.last_error = Some(e.to_string()),
+            RustyRarError::SizeLimit(limit) if matches!(self.last_job, Some(Job::Extract { .. })) => self.prompt = Some(Prompt::SizeLimit(limit)),
+            e if self.quick => {
+                if matches!(e, RustyRarError::Cancelled) {
+                    self.queue.clear();
+                }
+                self.job_ended(Err(e.to_string()));
+            }
+            e => {
+                self.saved_back(Err(e.to_string()));
+                self.last_error = Some(e.to_string());
+            }
         }
     }
 
@@ -1086,7 +1267,13 @@ impl RustyRarApp {
             dismiss = ui.button("Cancel").clicked();
         });
         if dismiss {
-            self.last_error = Some("Cancelled.".to_owned());
+            let text = "Cancelled.".to_owned();
+            if self.quick {
+                self.job_ended(Err(text));
+            } else {
+                self.saved_back(Err(text.clone()));
+                self.last_error = Some(text);
+            }
             return;
         }
         if !accept {
@@ -1129,49 +1316,76 @@ impl RustyRarApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(14.0);
-                ui.heading(
-                    RichText::new(if matches!(self.mode, LaunchMode::QuickCreate { .. }) {
-                        "RustyRAR — Creating Archive"
-                    } else {
-                        "RustyRAR — Extracting"
-                    })
-                    .size(18.0)
-                    .strong(),
-                );
+                let (doing, done) = match &self.last_job {
+                    Some(Job::Create { .. }) => ("Creating Archive", "Archive Created"),
+                    Some(Job::Test(_)) => ("Testing", "Tested"),
+                    Some(Job::Hash(_)) => ("Calculating Checksums", "Checksums"),
+                    _ => ("Extracting", "Extracted"),
+                };
+                let failed = self.results.iter().any(|(_, r)| r.is_err());
+                let title = match (busy || self.prompt.is_some(), failed) {
+                    (true, _) => doing,
+                    (false, true) => "Not Everything Was Done",
+                    (false, false) => done,
+                };
+                ui.heading(RichText::new(format!("RustyRAR — {title}")).size(18.0).strong());
                 ui.add_space(8.0);
                 if self.prompt.is_some() {
+                    if let Some(archive) = self.last_job.as_ref().and_then(Job::archive) {
+                        let name = archive.file_name().unwrap_or_default().to_string_lossy();
+                        ui.label(RichText::new(name).strong());
+                    }
                     self.draw_prompt(ui);
                     return;
                 }
-                let finished = !busy && self.last_error.is_none();
-                match (&self.last_error, &self.toast) {
-                    (Some(e), _) => ui.label(RichText::new(e).color(ERROR_COLOR)),
-                    (None, Some(done)) if !busy => ui.label(done),
-                    _ => ui.label(RichText::new(&self.status).color(Color32::GRAY)),
-                };
-                ui.add_space(12.0);
-                let frac = (pct / 100.0).clamp(0.0, 1.0);
-                ui.add(
-                    egui::ProgressBar::new(if finished { 1.0 } else { frac })
-                        .desired_width(400.0)
-                        .fill(ACCENT)
-                        .show_percentage(),
-                );
-                if !cur_file.is_empty() && busy {
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(cur_file).small().weak()).truncate());
-                }
-                ui.add_space(14.0);
                 if busy {
+                    ui.label(RichText::new(&self.status).color(Color32::GRAY));
+                    let all = self.results.len() + 1 + self.queue.len();
+                    if all > 1 {
+                        ui.label(RichText::new(format!("{} of {all}", self.results.len() + 1)).small().weak());
+                    }
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::ProgressBar::new((pct / 100.0).clamp(0.0, 1.0))
+                            .desired_width(400.0)
+                            .fill(ACCENT)
+                            .show_percentage(),
+                    );
+                    if !cur_file.is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(cur_file).small().weak()).truncate());
+                    }
+                    ui.add_space(14.0);
                     if ui.button("Cancel").clicked() {
+                        self.queue.clear();
                         self.cancel.cancel();
                     }
-                } else if ui.button("Close").clicked() {
+                    return;
+                }
+                if ui.button("Close").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if !self.warnings.is_empty() {
-                    self.draw_warnings(ui);
+                ui.add_space(8.0);
+                if let Some(rows) = &self.hashes {
+                    hash::draw(ui, rows);
+                    return;
                 }
+                ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    for (name, result) in &self.results {
+                        ui.horizontal_wrapped(|ui| {
+                            let (icon, color, text) = match result {
+                                Ok(text) => ("✔", OK_COLOR, text),
+                                Err(text) => ("✖", ERROR_COLOR, text),
+                            };
+                            ui.label(RichText::new(icon).color(color));
+                            ui.label(RichText::new(name).strong());
+                            ui.label(RichText::new(text).color(color).small());
+                        });
+                    }
+                    for warning in &self.warnings {
+                        ui.label(RichText::new(format!("• {warning}")).small());
+                    }
+                });
             });
         });
         if busy {
@@ -1316,6 +1530,13 @@ impl RustyRarApp {
                         });
                     });
                     ui.menu_button("Tools", |ui| {
+                        if ui.add_enabled(!busy, egui::Button::new("CRC-32 and SHA-256 of Files...")).clicked() {
+                            ui.close_menu();
+                            let files = dialogs::pick_files_dialog();
+                            if !files.is_empty() {
+                                self.start(Job::Hash(files));
+                            }
+                        }
                         if ui.button("Clear Current View").clicked() {
                             ui.close_menu();
                             self.listing = None;
@@ -1326,6 +1547,10 @@ impl RustyRarApp {
                         if ui.button("Settings...").clicked() {
                             ui.close_menu();
                             self.show_settings = true;
+                        }
+                        if ui.checkbox(self.view.flat(), "Flat View (files of all folders)").changed() {
+                            Self::save_setting("flat_view", (*self.view.flat()).into());
+                            ui.close_menu();
                         }
                         ui.separator();
                         if ui.selectable_label(self.theme == ThemeMode::Light, "Light Theme (Classic WinRAR)").clicked() {
@@ -1377,6 +1602,10 @@ impl RustyRarApp {
                             self.start_extract(l.archive_path.clone(), tgt);
                         }
                     }
+                    let file = self.view.selected_count() == 1 && self.view.selected_rows().all(|r| !r.is_dir);
+                    if Self::toolbar_btn(ui, "Edit", "📝", Color32::from_rgb(168, 85, 247), has_listing && file && !busy) {
+                        self.entry_action(EntryAction::Open(OpenWith::Editor));
+                    }
                     if Self::toolbar_btn(ui, "Test", "✔", Color32::from_rgb(16, 185, 129), has_listing && !busy) {
                         if let Some(l) = self.listing.clone() {
                             self.start(Job::Test(l.archive_path.clone()));
@@ -1388,7 +1617,7 @@ impl RustyRarApp {
                         self.toast = Some("Type in the Filter box on the right to search entries.".into());
                     }
                     if Self::toolbar_btn(ui, "Info", "ℹ", Color32::from_rgb(56, 189, 248), true) {
-                        self.show_settings = true;
+                        self.show_info = !self.show_info;
                     }
                     #[cfg(not(windows))]
                     let set_lbl = "Settings";
@@ -1413,10 +1642,17 @@ impl RustyRarApp {
                     if let Some(tex) = &self.logo_tex {
                         ui.image((tex.id(), Vec2::splat(20.0)));
                     }
+                    let up = ui.add_enabled(has_listing && !self.view.dir().is_empty(), egui::Button::new("⬆"));
+                    if up.on_hover_text("Up one folder (Backspace)").clicked() {
+                        self.view.go_up();
+                    }
                     let mut path_txt = self
                         .listing
                         .as_ref()
-                        .map(|l| l.archive_path.to_string_lossy().into_owned())
+                        .map(|l| {
+                            let inside = self.view.dir().replace('/', std::path::MAIN_SEPARATOR_STR);
+                            l.archive_path.join(inside).to_string_lossy().trim_end_matches(['/', '\\']).to_owned()
+                        })
                         .unwrap_or_else(|| "Drop an archive here or click Open...".to_owned());
                     let filter_w = 190.0;
                     let addr_w = (ui.available_width() - filter_w - 22.0).max(160.0);
@@ -1562,6 +1798,21 @@ impl RustyRarApp {
             }
         }
 
+        self.watch_opened(ctx, busy);
+        self.draw_opened(ctx, busy);
+        self.draw_closing(ctx);
+        self.draw_info(ctx);
+        if let Some(rows) = &self.hashes {
+            let mut open = true;
+            egui::Window::new("CRC-32 and SHA-256")
+                .open(&mut open)
+                .collapsible(false)
+                .default_size([660.0, 360.0])
+                .show(ctx, |ui| hash::draw(ui, rows));
+            if !open {
+                self.hashes = None;
+            }
+        }
         self.draw_edit_dialog(ctx, busy);
         self.draw_batch(ctx, busy);
 
@@ -1702,14 +1953,9 @@ impl RustyRarApp {
                         .clicked()
                     {
                         let ext = self.create_format.extension();
-                        let stem = self
-                            .create_inputs
-                            .first()
-                            .and_then(|p| p.file_stem())
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "archive".into());
+                        let (folder, stem) = archive_place(&self.create_inputs);
                         let default_name = format!("{stem}.{ext}");
-                        if let Some(out) = dialogs::save_archive_dialog(&default_name, ext) {
+                        if let Some(out) = dialogs::save_archive_dialog(folder.as_deref(), &default_name, ext) {
                             let pw = (!self.create_password.is_empty())
                                 .then(|| self.create_password.clone());
                             let inputs = self.create_inputs.clone();
@@ -1751,6 +1997,29 @@ impl RustyRarApp {
                         ui.selectable_value(&mut self.theme, ThemeMode::Light, "Light");
                     });
                     ui.add_space(8.0);
+                    ui.separator();
+                    ui.strong("Text Editor");
+                    ui.horizontal(|ui| {
+                        let hint = if cfg!(windows) { "Notepad" } else { "Default program" };
+                        let edit = egui::TextEdit::singleline(&mut self.text_editor)
+                            .desired_width(260.0)
+                            .hint_text(hint);
+                        let mut changed = ui.add(edit).changed();
+                        if ui.button("Browse...").clicked() {
+                            if let Some(p) = dialogs::pick_program_dialog() {
+                                self.text_editor = p.to_string_lossy().into_owned();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            Self::save_setting("text_editor", self.text_editor.trim().into());
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Edits files straight from an archive (F4). RustyRAR then offers to save them back.")
+                            .small()
+                            .weak(),
+                    );
                     ui.separator();
                     ui.strong("External RAR Encoder (optional, Total Commander style)");
                     ui.label(
@@ -1909,18 +2178,16 @@ impl eframe::App for RustyRarApp {
     #[cfg(windows)]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.dragged.clear();
+        self.opened.clear();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.poll_shared();
-        match self.mode {
-            LaunchMode::QuickExtract { .. } | LaunchMode::QuickCreate { .. } => {
-                self.draw_quick_mode(ctx);
-            }
-            LaunchMode::Normal(_) => {
-                self.draw_main_ui(ctx);
-            }
+        if self.quick {
+            self.draw_quick_mode(ctx);
+        } else {
+            self.draw_main_ui(ctx);
         }
     }
 }
@@ -1943,16 +2210,29 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
-    let mode = parse_launch_mode();
-    let is_quick = matches!(
-        mode,
-        LaunchMode::QuickExtract { .. } | LaunchMode::QuickCreate { .. }
-    );
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    let from_explorer = args.first().is_some_and(|a| a == verbs::SERVER);
+    #[cfg(windows)]
+    let mode = if from_explorer {
+        let name = args.get(1).and_then(|n| n.to_str()).unwrap_or_default();
+        match verbs::receive(name).and_then(|paths| command(name, paths)) {
+            Some(mode) => mode,
+            None => return Ok(()),
+        }
+    } else {
+        parse_launch_mode(args)
+    };
+    #[cfg(not(windows))]
+    let mode = parse_launch_mode(args);
+    let is_quick = matches!(mode, LaunchMode::Quick(_));
+    // Checksums are long.
+    let wide = matches!(&mode, LaunchMode::Quick(jobs) if matches!(jobs[..], [Job::Hash(_)]));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
         .with_app_id("dev.rustyrar.app")
         .with_inner_size(if is_quick {
-            [480.0, 230.0]
+            [if wide { 700.0 } else { 480.0 }, if wide { 360.0 } else { 230.0 }]
         } else {
             [1040.0, 680.0]
         })
@@ -1971,7 +2251,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         APP_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(RustyRarApp::new(cc, mode)))),
+        Box::new(move |cc| {
+            // Windows opens a program that Explorer asked for behind the other windows.
+            #[cfg(windows)]
+            if from_explorer {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Ok(Box::new(RustyRarApp::new(cc, mode)))
+        }),
     )
 }
 

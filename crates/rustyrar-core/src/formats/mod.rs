@@ -21,6 +21,8 @@ pub struct InputItem {
     pub archive_path: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Unix mode (ZIP, TAR) or 7z attributes to store instead of those of the file on disk.
+    pub attributes: Option<u32>,
 }
 
 /// Everything a new archive will contain.
@@ -75,6 +77,7 @@ pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet
                     archive_path,
                     is_dir: false,
                     size,
+                    attributes: None,
                 });
             } else {
                 warnings.push(same_name(raw_input));
@@ -127,6 +130,7 @@ pub fn collect_input_items(inputs: &[PathBuf], output: &Path) -> Result<InputSet
                 archive_path,
                 is_dir,
                 size,
+                attributes: None,
             });
         }
     }

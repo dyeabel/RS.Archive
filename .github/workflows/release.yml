@@ -36,7 +36,7 @@ jobs:
           "VERSION=$version" >> $env:GITHUB_ENV
 
       - run: cargo test --locked -p rustyrar-core -p rustyrar-cli
-      # Includes the test that uses the Recycle Bin.
+      # Includes the tests that use the Recycle Bin and the menu of Explorer.
       - run: cargo test --locked --manifest-path $env:NATIVE -- --include-ignored
       - run: cargo build --release --locked -p rustyrar-cli
       - run: cargo build --release --locked --manifest-path $env:NATIVE
@@ -78,10 +78,12 @@ jobs:
           Start-Setup (Get-Item out\*-setup.exe).FullName '/S'
           $command = (Get-ItemProperty "$class\shell\open\command").'(default)'
           if ($command -ne "`"$dir\rustyrar-desktop.exe`" `"%1`"") { throw "Wrong command: $command" }
+          $menu = 'HKCU:\Software\Classes\AllFilesystemObjects\shell\RustyRAR'
+          if (-not (Test-Path $menu)) { throw 'No Explorer menu' }
           & "$dir\rustyrar.exe" --version
           # _?= keeps the uninstaller in place, so that this step waits for it.
           Start-Setup "$dir\Uninstall.exe" "/S _?=$dir"
-          $left = $class, 'HKCU:\Software\RustyRAR', "$dir\rustyrar-desktop.exe" | Where-Object { Test-Path $_ }
+          $left = $class, $menu, 'HKCU:\Software\RustyRAR', "$dir\rustyrar-desktop.exe" | Where-Object { Test-Path $_ }
           if ($left) { throw "Left behind: $left" }
 
       - name: Checksums

@@ -42,7 +42,7 @@ Get the installer or the portable ZIP from the **[latest release](https://github
 
 ## Standalone Extraction Box
 
-Right-click any archive in Windows Explorer and choose **Extract Here**, **Extract to Folder**, or **Compress with RustyRAR** to launch a compact, WinRAR-style progress box without opening the full window — complete with **Elapsed time**, **Time left (ETA)**, live **Speed**, **Background**, **Pause / Resume**, and **Cancel**.
+Select files, folders, or archives in Windows Explorer, right-click them, and use the **RustyRAR** menu: **Add to .zip Archive** packs the whole selection into one archive, and **Extract Here** or **Extract to Folder** extracts every selected archive. That launches a compact, WinRAR-style progress box without opening the full window — complete with **Elapsed time**, **Time left (ETA)**, live **Speed**, **Background**, **Pause / Resume**, and **Cancel**.
 
 <p align="center">
   <img src=".github/assets/extract-box.png" width="44%" alt="RustyRAR standalone compact extraction progress window">
@@ -58,11 +58,14 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 - **Split archives.** Cut ZIP and 7Z archives into parts for e-mail or FAT32 (`name.zip.001`, `name.zip.002`, ...). Open any part to work with the whole archive; 7-Zip reads them too.
 - **Checked after packing.** New archives are read back and compared with the files. If you want, the originals then go to the Recycle Bin, and only those that are safely in the archive.
 - **Several archives at once.** Drop them on the window: each is extracted into a new folder, and failed ones can be tried again.
+- **Open and edit files in the archive.** Double click opens a file in its usual program, **Open With...** in any other, and **F4** in the text editor from the settings. When you save the file there, RustyRAR offers to put it back into the archive.
+- **Folders, sorting, and details.** Walk through the folders of an archive or switch to a flat view, sort by any column, and see everything about the archive and the selection in **Info**.
+- **Checksums.** CRC-32 and SHA-256 of any files, from the Tools menu or from Explorer.
 - **Supported archives only.** The disk browser hides unrelated files (images, videos, etc.) so folders stay focused on archives you can open and extract.
 - **Quick Look preview.** Inspect text, source code, images, or binary hex dumps right inside an archive before extracting.
 - **Drag and drop both ways.** Drop archives to open them, drop files or folders to compress them or add them to the open archive, or drag selected entries straight out to Windows Explorer.
 - **Zip-Slip protection.** Every extracted path is strictly sanitized against `..`, drive letters, UNC paths, NUL bytes, Windows reserved device names, and escaping symlinks.
-- **Native Windows shell integration.** Reversible per-user (HKCU) right-click menu entries (**Open with RustyRAR**, **Extract Here**, **Extract to Folder**, **Compress with RustyRAR**) plus registration inside Windows' native **Open with...** dialog. **Settings → Open by double click...** makes RustyRAR the default app for archives.
+- **Native Windows shell integration.** Reversible per-user (HKCU) **RustyRAR** right-click menu that handles a selection of any size as one (**Open Archive**, **Extract Files...**, **Extract Here**, **Extract to Folder**, **Test Archive**, **Add to Archive...**, **Add to .7z Archive**, **Add to .zip Archive**, **CRC-32 and SHA-256**) plus registration inside Windows' native **Open with...** dialog. **Settings → Open by double click...** makes RustyRAR the default app for archives.
 
 ## Supported Formats
 

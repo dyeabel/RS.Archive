@@ -2,7 +2,8 @@
 //! offers RustyRAR for. Everything is under HKEY_CURRENT_USER and can be removed again.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use crate::verbs::{COMMANDS, Command, SERVER, class_id};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 
@@ -12,16 +13,28 @@ const EXTS: [&str; 9] = [
 const APP: &str = r"Software\Classes\Applications\rustyrar-desktop.exe";
 const PROG_ID: &str = "RustyRAR.Archive";
 const CAPABILITIES: &str = r"Software\RustyRAR\Capabilities";
-const COMPRESS: [&str; 2] = [
+/// The submenu of commands: for every file and folder, and a longer one for archives.
+const MENU: &str = "RustyRAR";
+const ALL_FILES: &str = r"Software\Classes\AllFilesystemObjects\shell";
+/// Commands of version 0.4 and older, which ran once for each selected file.
+const OLD_COMPRESS: [&str; 2] = [
     r"Software\Classes\*\shell\RustyRAR.Compress",
     r"Software\Classes\Directory\shell\RustyRAR.Compress",
 ];
-/// Key, label, and arguments of the commands for archives.
-const VERBS: [(&str, &str, &str); 3] = [
-    ("RustyRAR.Open", "Open with RustyRAR", r#""%1""#),
-    ("RustyRAR.ExtractHere", "Extract Here (RustyRAR)", r#"extract --here "%1""#),
-    ("RustyRAR.ExtractFolder", "Extract to Folder (RustyRAR)", r#"extract --to-folder "%1""#),
-];
+const OLD_VERBS: [&str; 3] = ["RustyRAR.Open", "RustyRAR.ExtractHere", "RustyRAR.ExtractFolder"];
+
+fn archive_shell(ext: &str) -> String {
+    format!(r"Software\Classes\SystemFileAssociations\{ext}\shell")
+}
+
+fn class_key(command: &Command) -> String {
+    format!(r"Software\Classes\CLSID\{}", class_text(command))
+}
+
+fn class_text(command: &Command) -> String {
+    let class = class_id(command.name).expect("listed commands have a class");
+    format!("{{{class:?}}}")
+}
 
 fn hkcu() -> RegKey {
     RegKey::predef(HKEY_CURRENT_USER)
@@ -48,42 +61,55 @@ fn remove_value(root: &RegKey, key: &str, name: &str) -> io::Result<()> {
     }
 }
 
-fn set_verb(root: &RegKey, key: &str, label: &str, exe: &str, args: &str) -> io::Result<()> {
-    set(root, key, "", label)?;
-    set(root, key, "Icon", &format!("{exe},0"))?;
-    set(root, &format!(r"{key}\command"), "", &format!(r#""{exe}" {args}"#))
+fn add_submenu(root: &RegKey, shell: &str, exe: &str, archives: bool) -> io::Result<()> {
+    let menu = format!(r"{shell}\{MENU}");
+    set(root, &menu, "MUIVerb", "RustyRAR")?;
+    set(root, &menu, "Icon", &format!("{exe},0"))?;
+    // Empty: the commands are in the `shell` key below.
+    set(root, &menu, "SubCommands", "")?;
+    set(root, &menu, "MultiSelectModel", "Player")?;
+    for (n, command) in COMMANDS.iter().enumerate().filter(|(_, c)| archives || !c.archives) {
+        // Windows sorts them by the name of the key.
+        let key = format!(r"{menu}\shell\{n:02}.{}", command.name);
+        set(root, &key, "MUIVerb", command.label)?;
+        set(root, &key, "MultiSelectModel", "Player")?;
+        set(root, &format!(r"{key}\command"), "DelegateExecute", &class_text(command))?;
+    }
+    Ok(())
 }
 
 fn add_menu(root: &RegKey, exe: &str) -> io::Result<()> {
-    for key in COMPRESS {
-        set_verb(root, key, "Compress with RustyRAR", exe, r#"create "%1.zip" "%1""#)?;
+    remove_menu(root)?;
+    for command in &COMMANDS {
+        let class = class_key(command);
+        set(root, &class, "", &format!("RustyRAR: {}", command.label))?;
+        let server = format!(r#""{exe}" {SERVER} {}"#, command.name);
+        set(root, &format!(r"{class}\LocalServer32"), "", &server)?;
     }
+    add_submenu(root, ALL_FILES, exe, false)?;
     // The "Open with..." dialog
     set(root, APP, "FriendlyAppName", "RustyRAR")?;
     set(root, &format!(r"{APP}\DefaultIcon"), "", &format!("{exe},0"))?;
     set(root, &format!(r"{APP}\shell\open\command"), "", &format!(r#""{exe}" "%1""#))?;
-    for (key, label, args) in &VERBS[1..] {
-        set_verb(root, &format!(r"{APP}\shell\{key}"), label, exe, args)?;
-    }
     for ext in EXTS {
         set(root, &format!(r"{APP}\SupportedTypes"), ext, "")?;
-        for (key, label, args) in VERBS {
-            let key = format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{key}");
-            set_verb(root, &key, label, exe, args)?;
-        }
+        add_submenu(root, &archive_shell(ext), exe, true)?;
     }
     Ok(())
 }
 
 fn remove_menu(root: &RegKey) -> io::Result<()> {
-    for key in COMPRESS.into_iter().chain([APP]) {
+    for key in OLD_COMPRESS.into_iter().chain([APP]) {
         remove(root, key)?;
     }
+    remove(root, &format!(r"{ALL_FILES}\{MENU}"))?;
     for ext in EXTS {
-        for (key, ..) in VERBS {
-            let key = format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{key}");
-            remove(root, &key)?;
+        for key in OLD_VERBS.into_iter().chain([MENU]) {
+            remove(root, &format!(r"{}\{key}", archive_shell(ext)))?;
         }
+    }
+    for command in &COMMANDS {
+        remove(root, &class_key(command))?;
     }
     Ok(())
 }
@@ -127,7 +153,7 @@ fn finish(result: io::Result<()>) -> Result<(), String> {
 }
 
 pub fn menu_enabled() -> bool {
-    hkcu().open_subkey(COMPRESS[0]).is_ok()
+    hkcu().open_subkey(format!(r"{ALL_FILES}\{MENU}")).is_ok() || hkcu().open_subkey(OLD_COMPRESS[0]).is_ok()
 }
 
 pub fn file_types_enabled() -> bool {
@@ -160,16 +186,19 @@ fn registered_exe(root: &RegKey, key: &str) -> Option<PathBuf> {
 }
 
 /// A portable copy may have been moved: point its commands to where it is now. Commands of
-/// another copy that still exists stay as they are.
+/// another copy that still exists stay as they are, except that this copy brings its own old
+/// ones up to date.
 pub fn repair() {
-    let gone = |key: &str| {
-        registered_exe(&hkcu(), &format!(r"{key}\command"))
-            .is_some_and(|exe| !Path::new(&exe).exists())
-    };
-    if gone(COMPRESS[0]) {
+    let exe_of = |key: &str| registered_exe(&hkcu(), key);
+    let gone = |key: &str| exe_of(key).is_some_and(|exe| !exe.exists());
+    let old = exe_of(&format!(r"{}\command", OLD_COMPRESS[0]));
+    let own = std::env::current_exe().ok();
+    if gone(&format!(r"{}\LocalServer32", class_key(&COMMANDS[0])))
+        || old.is_some_and(|exe| !exe.exists() || Some(&exe) == own.as_ref())
+    {
         let _ = set_menu(true);
     }
-    if gone(&format!(r"Software\Classes\{PROG_ID}\shell\open")) {
+    if gone(&format!(r"Software\Classes\{PROG_ID}\shell\open\command")) {
         let _ = set_file_types(true);
     }
 }
@@ -191,9 +220,25 @@ mod tests {
 
         let open = format!(r"Software\Classes\{PROG_ID}\shell\open\command");
         assert_eq!(registered_exe(&root, &open), Some(PathBuf::from(exe)));
-        let key = r"Software\Classes\SystemFileAssociations\.7z\shell\RustyRAR.ExtractHere\command";
-        let command: String = root.open_subkey(key).unwrap().get_value("").unwrap();
-        assert_eq!(command, format!(r#""{exe}" extract --here "%1""#));
+        let value = |key: &str, name: &str| -> String {
+            root.open_subkey(key).unwrap().get_value(name).unwrap()
+        };
+        let command = format!(r"{ALL_FILES}\RustyRAR\shell\07.add-zip\command");
+        let class = value(&command, "DelegateExecute");
+        assert_eq!(
+            value(&format!(r"Software\Classes\CLSID\{class}\LocalServer32"), ""),
+            format!(r#""{exe}" --explorer-command add-zip"#)
+        );
+        let count = |shell: &str| {
+            let key = root.open_subkey(format!(r"{shell}\RustyRAR\shell")).unwrap();
+            key.enum_keys().count()
+        };
+        assert_eq!((count(ALL_FILES), count(&archive_shell(".7z"))), (4, 9));
+        // What version 0.4 registered goes away too.
+        for key in OLD_COMPRESS {
+            set(&root, &format!(r"{key}\command"), "", "old").unwrap();
+        }
+        set(&root, &format!(r"{}\{}", archive_shell(".zip"), OLD_VERBS[1]), "", "old").unwrap();
 
         remove_menu(&root).unwrap();
         remove_file_types(&root).unwrap();

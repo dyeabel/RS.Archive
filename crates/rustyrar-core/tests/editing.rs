@@ -7,6 +7,7 @@ use rustyrar_core::{
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -382,6 +383,82 @@ fn tar_links_and_attributes_survive() {
             ("soft".into(), 0o777, Some("d/run.sh".into()), false),
         ]
     );
+}
+
+fn replace(path: &str, input: &Path) -> ArchiveEdit {
+    ArchiveEdit::Replace {
+        path: path.to_owned(),
+        input: input.to_path_buf(),
+        level: CompressionLevel::Normal,
+    }
+}
+
+#[test]
+fn replacing_changes_only_the_content_of_one_file() {
+    for (format, ext) in FORMATS {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            &[
+                ("d/a.txt", b"old"),
+                ("d/b.txt", b"b"),
+                ("edited/other name.tmp", b"new content"),
+                ("edited/empty", b""),
+            ],
+        );
+        let archive = tmp.path().join(format!("x.{ext}"));
+        create(&options(&[tmp.path().join("d")], &archive, format)).unwrap();
+        let input = tmp.path().join("edited/other name.tmp");
+        edit(&archive, None, replace("d/a.txt", &input)).unwrap();
+        let now = contents(&archive, None);
+        assert_eq!(names(&now), ["d/a.txt", "d/b.txt"], "{ext}");
+        assert_eq!(now["d/a.txt"], b"new content");
+        edit(&archive, None, replace("d/a.txt", &tmp.path().join("edited/empty"))).unwrap();
+        assert_eq!(contents(&archive, None)["d/a.txt"], b"");
+
+        let before = fs::read(&archive).unwrap();
+        for bad in [
+            replace("d/gone.txt", &input),
+            replace("d", &input),
+            replace("d/a.txt", &tmp.path().join("d")),
+        ] {
+            assert!(edit(&archive, None, bad).is_err(), "{ext}");
+        }
+        assert_eq!(fs::read(&archive).unwrap(), before);
+    }
+}
+
+#[test]
+fn replacing_keeps_unix_permissions() {
+    let tmp = TempDir::new().unwrap();
+    write(tmp.path(), &[("new.sh", b"#!/bin/bash")]);
+    let input = tmp.path().join("new.sh");
+
+    let archive = tmp.path().join("x.tar");
+    let mut b = tar::Builder::new(fs::File::create(&archive).unwrap());
+    let mut h = tar::Header::new_gnu();
+    h.set_mode(0o755);
+    h.set_size(3);
+    b.append_data(&mut h, "run.sh", &b"#!x"[..]).unwrap();
+    b.finish().unwrap();
+    drop(b);
+    edit(&archive, None, replace("run.sh", &input)).unwrap();
+    let mut ar = tar::Archive::new(fs::File::open(&archive).unwrap());
+    let entry = ar.entries().unwrap().next().unwrap().unwrap();
+    assert_eq!(entry.header().mode().unwrap(), 0o755);
+
+    let archive = tmp.path().join("x.zip");
+    let mut z = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default()
+        .system(zip::System::Unix)
+        .unix_permissions(0o755);
+    z.start_file("run.sh", options).unwrap();
+    z.write_all(b"#!x").unwrap();
+    z.finish().unwrap();
+    edit(&archive, None, replace("run.sh", &input)).unwrap();
+    let mut z = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    let mode = z.by_index(0).unwrap().unix_mode().unwrap();
+    assert_eq!(mode & 0o777, 0o755);
 }
 
 #[test]

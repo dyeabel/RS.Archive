@@ -185,6 +185,9 @@ pub fn write_tar_items<W: Write>(
             let mut header = tar::Header::new_gnu();
             header.set_metadata(&meta);
             header.set_size(meta.len());
+            if let Some(mode) = item.attributes {
+                header.set_mode(mode);
+            }
             header.set_cksum();
             builder.append_data(&mut header, &item.archive_path, &mut file)?;
             tracker.inc_files(1);
@@ -241,6 +244,7 @@ fn edit_tar_stream<R: Read, W: Write>(
     cancel: &CancelToken,
 ) -> Result<(), RustyRarError> {
     let mut archive = Archive::new(source);
+    let mut added = plan.added.clone();
     let mapped = |path: &str| match normalize_archive_entry_path(path) {
         Ok(norm) if !norm.is_empty() => plan.map(&norm),
         _ => Mapped::Same, // not listed either; leave it alone
@@ -256,7 +260,12 @@ fn edit_tar_stream<R: Read, W: Write>(
         }
         let old_path = entry.path()?.to_string_lossy().into_owned();
         let path = match mapped(&old_path) {
-            Mapped::Dropped => continue,
+            Mapped::Dropped => {
+                if let Ok(norm) = normalize_archive_entry_path(&old_path) {
+                    plan.take_over(&mut added, &norm, header.mode().ok());
+                }
+                continue;
+            }
             Mapped::Renamed(new) => new,
             Mapped::Same => old_path.clone(),
         };
@@ -325,7 +334,7 @@ fn edit_tar_stream<R: Read, W: Write>(
         Err(e) if !is_trailing_garbage(&e) => return Err(RustyRarError::Corrupted(e.to_string())),
         _ => {}
     }
-    write_tar_items(builder, &plan.added, tracker, cancel)
+    write_tar_items(builder, &added, tracker, cancel)
 }
 
 struct CountingReader<R> {

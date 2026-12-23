@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use zip::write::{FileOptions, SimpleFileOptions};
-use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
+use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::RustyRarError;
 use crate::edit::{EditPlan, Mapped};
@@ -130,6 +130,9 @@ fn write_zip_file<W: Write + Seek>(
     let mut options = options.large_file(meta.len() >= u32::MAX as u64);
     if let Some(t) = meta.modified().ok().and_then(zip_time) {
         options = options.last_modified_time(t);
+    }
+    if let Some(mode) = item.attributes {
+        options = options.system(System::Unix).unix_permissions(mode);
     }
     writer.start_file(&item.archive_path, options)?;
     io::copy(
@@ -271,6 +274,7 @@ pub(crate) fn edit_zip<W: Write + Seek>(
 
     let mut encrypted: Option<(u64, usize)> = None;
     let mut kept = Vec::new();
+    let mut added = plan.added.clone();
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i)?;
         if entry.encrypted() && !entry.is_dir() {
@@ -282,7 +286,11 @@ pub(crate) fn edit_zip<W: Write + Seek>(
             // An entry with an unsafe name is not listed either; leave it alone.
             Err(_) => kept.push((i, None)),
             Ok(norm) => match plan.map(&norm) {
-                Mapped::Dropped => {}
+                Mapped::Dropped => {
+                    // Entries made on Windows have no mode; the library would invent one.
+                    let mode = entry.unix_mode().filter(|_| entry.system() == System::Unix);
+                    plan.take_over(&mut added, &norm, mode);
+                }
                 Mapped::Same => kept.push((i, None)),
                 Mapped::Renamed(new) if entry.is_dir() => kept.push((i, Some(new + "/"))),
                 Mapped::Renamed(new) => kept.push((i, Some(new))),
@@ -311,7 +319,7 @@ pub(crate) fn edit_zip<W: Write + Seek>(
     }
     write_zip_items(
         &mut writer,
-        &plan.added,
+        &added,
         plan.level,
         password,
         0,

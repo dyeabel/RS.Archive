@@ -133,7 +133,11 @@ fn write_7z_items<W: Write + Seek>(
     for item in items {
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
-        let entry = SevenZEntry::from_path(&item.disk_path, item.archive_path.clone());
+        let mut entry = SevenZEntry::from_path(&item.disk_path, item.archive_path.clone());
+        if let Some(attributes) = item.attributes {
+            entry.has_windows_attributes = true;
+            entry.windows_attributes = attributes;
+        }
         // An empty file must be stored without a stream, otherwise other tools reject the archive.
         let source = if item.is_dir || item.size == 0 {
             None
@@ -258,9 +262,15 @@ pub(crate) fn edit_7z<W: Write + Seek>(
                 .map_err(|e| map_7z_error(e, false))?;
         }
     }
+    let mut added = plan.added.clone();
+    for entry in archive.files.iter().filter(|e| e.has_windows_attributes) {
+        if let Ok(norm) = normalize_archive_entry_path(entry.name()) {
+            plan.take_over(&mut added, &norm, Some(entry.windows_attributes));
+        }
+    }
     write_7z_items(
         &mut writer,
-        &plan.added,
+        &added,
         plan.level,
         new_password,
         0,

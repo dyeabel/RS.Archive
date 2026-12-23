@@ -2489,6 +2489,7 @@ dependencies = [
 name = "rustyrar-native"
 version = "0.4.0"
 dependencies = [
+ "crc32fast",
  "eframe",
  "egui_extras",
  "image",
